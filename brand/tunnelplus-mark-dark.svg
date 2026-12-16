@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" role="img" aria-label="Koha TunnelPlus">
+  <path d="M10 110 V60 A50 50 0 0 1 110 60 V110" fill="none" stroke="#7d93b2" stroke-width="9" stroke-linecap="round" stroke-dasharray="2 15"/>
+  <path d="M27 110 V62 A33 33 0 0 1 93 62 V110" fill="none" stroke="#7ec9ff" stroke-width="10" stroke-linecap="round"/>
+  <path d="M43 110 V66 A17 17 0 0 1 77 66 V110" fill="none" stroke="#ffffff" stroke-width="10" stroke-linecap="round"/>
+  <rect x="56" y="80" width="8" height="26" rx="4" fill="#1f9a55"/>
+  <rect x="49" y="89" width="22" height="8" rx="4" fill="#1f9a55"/>
+</svg>

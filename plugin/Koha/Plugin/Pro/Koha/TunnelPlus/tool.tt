@@ -1,0 +1,218 @@
+[% INCLUDE 'doc-head-open.inc' %]
+<title>TunnelPlus &rsaquo; Tools &rsaquo; Koha</title>
+[% INCLUDE 'doc-head-close.inc' %]
+</head>
+<body id="plugin_tunnelplus_tool" class="tools">
+[% INCLUDE 'header.inc' %]
+[% INCLUDE 'cat-search.inc' %]
+
+<nav id="breadcrumbs" aria-label="Breadcrumb" class="breadcrumb">
+  <ol>
+    <li><a href="/cgi-bin/koha/mainpage.pl">Home</a></li>
+    <li><a href="/cgi-bin/koha/tools/tools-home.pl">Tools</a></li>
+    <li><a href="#" aria-current="page">TunnelPlus</a></li>
+  </ol>
+</nav>
+
+[% USE date %]
+<div class="main container-fluid tp">
+  [% INCLUDE "$PLUGIN_DIR/brand.inc" %]
+
+  [% IF status_error %]
+    <div class="alert alert-warning"><strong>The VPN server can't be reached from Koha.</strong> [% status_error.message | html %]
+      [% IF access == 'all' %]<a href="/cgi-bin/koha/plugins/run.pl?class=[% CLASS | uri %]&amp;method=configure">Open the settings</a> to see what's needed.[% END %]</div>
+  [% ELSIF !status.configured %]
+    <div class="alert alert-info">The VPN server hasn't been set up yet.
+      [% IF access == 'all' %]<a href="/cgi-bin/koha/plugins/run.pl?class=[% CLASS | uri %]&amp;method=configure">Set it up in the settings.</a>[% ELSE %]Ask an administrator to set it up.[% END %]</div>
+  [% END %]
+
+  [% IF outdated %]<div class="alert alert-info"><strong>[% outdated | html %] [% IF outdated == 1 %]device was[% ELSE %]devices were[% END %] set up with older VPN settings</strong>, for example before the VPN's DNS was switched on. They may still connect, but not reach the staff interface through the tunnel. Press <em>Reissue</em> next to each one and import the new QR code or file on that device.</div>[% END %]
+  [% IF unlocked %]<div class="alert alert-warning"><strong>Lockdown was turned off from the server.</strong> Staff can log in without the VPN again until an administrator switches it back on in the settings.</div>[% END %]
+  [% IF status && !status_error && access != 'all' && !my_library_participates %]
+    <div class="alert alert-info">Your library isn't using the VPN. An administrator can add it under TunnelPlus settings.</div>
+  [% END %]
+
+  [% connected = 0 %]
+  [% FOREACH p IN status.peers %][% IF p.latest_handshake && (status.checked_at - p.latest_handshake) < 180 %][% connected = connected + 1 %][% END %][% END %]
+
+  <div class="tp-grid">
+    <div class="tp-stat">
+      <div class="tp-label">Service</div>
+      <div class="tp-value">
+        [% IF status.interface_up %]<span class="tp-dot ok"></span>Running[% ELSIF status %]<span class="tp-dot fail"></span>Stopped[% ELSE %]<span class="tp-dot warn"></span>Unknown[% END %]
+      </div>
+      [% IF status %]<p class="tp-hint">[% status.interface | html %] &middot; UDP [% status.listen_port | html %] &middot; [% status.subnet | html %]</p>[% END %]
+    </div>
+    <div class="tp-stat">
+      <div class="tp-label">Connected now</div>
+      <div class="tp-value">[% connected %]</div>
+      <p class="tp-hint">Devices with a handshake in the last 3 minutes</p>
+    </div>
+    <div class="tp-stat">
+      <div class="tp-label">Active devices</div>
+      <div class="tp-value">[% status.peers.size || 0 %]</div>
+      <p class="tp-hint">On the VPN server, all libraries</p>
+    </div>
+    <div class="tp-stat">
+      <div class="tp-label">Server checks</div>
+      [% problems = 0 %][% FOREACH c IN preflight.checks %][% IF c.status == 'warn' || c.status == 'fail' %][% problems = problems + 1 %][% END %][% END %]
+      <div class="tp-value">[% IF !preflight %]&ndash;[% ELSIF preflight.error %]<span class="tp-dot fail"></span>Failed[% ELSIF problems %]<span class="tp-dot warn"></span>[% problems %] to fix[% ELSE %]<span class="tp-dot ok"></span>All good[% END %]</div>
+      [% IF preflight.checked_at %]<p class="tp-hint">Checked [% date.format(preflight.checked_at, '%Y-%m-%d %H:%M') | html %]</p>[% END %]
+    </div>
+  </div>
+
+  [% base = "/cgi-bin/koha/plugins/run.pl?class=" _ CLASS _ "&method=tool" %]
+  <ul class="nav nav-tabs" style="margin-bottom:16px">
+    <li role="presentation"[% UNLESS view %] class="active"[% END %]><a href="[% base | url %]">Devices</a></li>
+    <li role="presentation"[% IF view == 'log' %] class="active"[% END %]><a href="[% base _ '&view=log' | url %]">Access log</a></li>
+    <li role="presentation"[% IF view == 'activity' %] class="active"[% END %]><a href="[% base _ '&view=activity' | url %]">Activity</a></li>
+  </ul>
+
+  [% BLOCK conn_table %]
+    [% IF rows.size %]
+    <div class="table-responsive">
+    <table class="table table-condensed">
+      <thead><tr><th>Device</th><th>Staff member</th><th>Library</th><th>From</th><th>Started</th><th>Duration</th><th>Data</th></tr></thead>
+      <tbody>
+      [% FOREACH c IN rows %]
+        <tr>
+          <td>[% c.device_name | html %][% IF c.device_status != 'active' %] <span class="label label-default">[% c.device_status | html %]</span>[% END %]</td>
+          <td>[% c.firstname | html %] [% c.surname | html %]</td>
+          <td>[% c.branchname || c.branchcode | html %]</td>
+          <td>[% c.endpoint | html %]</td>
+          <td>[% c.started_on | html %]</td>
+          <td>[% IF c.is_open %]<span class="tp-dot ok"></span>Connected now[% ELSIF c.minutes < 1 %]under a minute[% ELSIF c.minutes < 60 %][% c.minutes | html %] min[% ELSE %][% c.minutes div 60 | html %] h [% c.minutes mod 60 | html %] min[% END %]</td>
+          <td>[% mb = (c.rx_bytes + c.tx_bytes) / 1048576 %][% mb | format('%.1f') %] MB</td>
+        </tr>
+      [% END %]
+      </tbody>
+    </table>
+    </div>
+    [% ELSE %]<p class="tp-hint">No connections recorded[% IF days %] in the last [% days | html %] days[% END %].</p>[% END %]
+  [% END %]
+
+  [% IF view == 'log' %]
+  <section class="tp-card">
+    <h2>Access log</h2>
+    <form method="get" action="/cgi-bin/koha/plugins/run.pl" class="form-inline" style="margin-bottom:12px">
+      <input type="hidden" name="class" value="[% CLASS | html %]"><input type="hidden" name="method" value="tool"><input type="hidden" name="view" value="log">
+      <label>Last <select name="days" class="form-control input-sm">[% FOREACH n IN [1, 7, 30, 90, 365] %]<option value="[% n | html %]"[% IF days == n %] selected[% END %]>[% n | html %] [% IF n == 1 %]day[% ELSE %]days[% END %]</option>[% END %]</select></label>
+      [% IF access == 'all' %]
+      <label style="margin-left:10px">Library <select name="branchcode" class="form-control input-sm"><option value="">All</option>[% FOREACH l IN all_libraries %]<option value="[% l.branchcode | html %]"[% IF log_branch == l.branchcode %] selected[% END %]>[% l.branchname | html %]</option>[% END %]</select></label>
+      [% END %]
+      <button type="submit" class="btn btn-default btn-sm">Show</button>
+    </form>
+    [% PROCESS conn_table rows = connections %]
+    <p class="tp-hint">A connection runs from the device's first handshake until it's quiet for 3 minutes. Logs are kept for [% settings.log_retention_days | html %] days.</p>
+  </section>
+  [% ELSIF view == 'activity' %]
+  <section class="tp-card">
+    <h2>Activity</h2>
+    [% IF activity.size %]
+    <table class="table table-condensed">
+      <thead><tr><th>When</th><th>Who</th><th>What</th></tr></thead>
+      <tbody>[% FOREACH a IN activity %]<tr><td style="white-space:nowrap">[% a.created_on | html %]</td><td>[% IF a.borrowernumber %][% a.firstname | html %] [% a.surname | html %][% ELSE %]<span class="tp-hint">TunnelPlus</span>[% END %]</td><td>[% a.summary | html %]</td></tr>[% END %]</tbody>
+    </table>
+    [% ELSE %]<p class="tp-hint">Nothing yet.</p>[% END %]
+  </section>
+  [% ELSE %]
+  [% IF done == 'revoked' %]<div class="alert alert-success">The device was revoked. It can no longer connect.</div>
+  [% ELSIF done == 'renewed' %]<div class="alert alert-success">The device was renewed.</div>[% END %]
+  [% IF action_error %]<div class="alert alert-warning">[% action_error | html %]</div>[% END %]
+
+  [% IF can_add && add_libraries.size %]
+  <section class="tp-card">
+    <h2>Add a device</h2>
+    [% IF add_error %]<div class="alert alert-warning">[% add_error | html %]</div>[% END %]
+    <form method="post" action="/cgi-bin/koha/plugins/run.pl" class="tp-form">
+      [% INCLUDE 'csrf-token.inc' %]
+      <input type="hidden" name="class" value="[% CLASS | html %]">
+      <input type="hidden" name="method" value="tool">
+      <input type="hidden" name="op" value="cud-add">
+      <div class="row">
+        <div class="col-sm-4 form-group">
+          <label for="tp-name">Device name</label>
+          <input type="text" class="form-control" id="tp-name" name="name" maxlength="80" required value="[% form.name | html %]" placeholder="Front desk laptop">
+        </div>
+        <div class="col-sm-3 form-group">
+          <label for="tp-owner">Staff member</label>
+          <input type="text" class="form-control" id="tp-owner" name="owner" value="[% form.owner | html %]" placeholder="[% me | html %] (you)">
+          <p class="tp-hint">Username or card number. Leave empty for yourself.</p>
+        </div>
+        <div class="col-sm-3 form-group">
+          <label for="tp-branch">Library</label>
+          <select class="form-control" id="tp-branch" name="branchcode">
+          [% FOREACH l IN add_libraries %]<option value="[% l.branchcode | html %]"[% IF (form.branchcode || my_branchcode) == l.branchcode %] selected[% END %]>[% l.branchname | html %]</option>[% END %]
+          </select>
+        </div>
+        <div class="col-sm-2 form-group">
+          <label for="tp-days">Expires in (days)</label>
+          <input type="number" class="form-control" id="tp-days" name="days" min="0" value="[% form.days || settings.default_expiry_days | html %]">
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary">Add device and show its QR code</button>
+    </form>
+  </section>
+  [% END %]
+
+  <section class="tp-card">
+    <h2>Devices [% IF show_all %]<small>(including revoked and expired)</small>[% END %]</h2>
+    [% IF devices.size %]
+    <div class="table-responsive">
+    <table class="table">
+      <thead><tr><th>Device</th><th>Staff member</th><th>Library</th><th>Address</th><th>Connection</th><th>Expires</th><th></th></tr></thead>
+      <tbody>
+      [% FOREACH d IN devices %]
+        <tr[% IF d.status != 'active' %] class="text-muted"[% END %]>
+          <td><strong>[% d.name | html %]</strong>[% IF d.status != 'active' %] <span class="label label-default">[% d.status | html %]</span>[% END %]
+            [% IF d.needs_reissue %]<div class="tp-hint"><span class="tp-dot warn"></span>Set up with older settings. Press <em>Reissue</em> and import the new QR code or file on the device.</div>[% END %]</td>
+          <td>[% IF d.borrowernumber %][% d.firstname | html %] [% d.surname | html %][% ELSE %]&ndash;[% END %]</td>
+          <td>[% d.branchname || d.branchcode | html %]</td>
+          <td><code>[% d.ip | html %]</code></td>
+          <td>
+            [% IF d.live.connected %]<span class="tp-dot ok"></span>Connected[% IF d.live.endpoint %] <span class="tp-hint">from [% d.live.endpoint | html %]</span>[% END %]
+            [% ELSIF d.live.handshake %]<span class="tp-dot warn"></span>Last seen [% date.format(d.live.handshake, '%Y-%m-%d %H:%M') | html %]
+            [% ELSIF d.last_handshake %]Last seen [% d.last_handshake | html %]
+            [% ELSE %]<span class="tp-hint">Never connected</span>[% END %]
+          </td>
+          <td>[% IF d.expires_on %][% d.expires_on.substr(0, 10) | html %][% ELSE %]Never[% END %]</td>
+          <td style="white-space:nowrap">
+          [% IF d.status == 'active' %]
+            <form method="post" action="/cgi-bin/koha/plugins/run.pl" style="display:inline">
+              [% INCLUDE 'csrf-token.inc' %]
+              <input type="hidden" name="class" value="[% CLASS | html %]"><input type="hidden" name="method" value="tool">
+              <input type="hidden" name="device_id" value="[% d.id | html %]">
+              [% IF d.expires_on %]<button type="submit" name="op" value="cud-renew" class="btn btn-default btn-xs">Renew</button>[% END %]
+              <button type="submit" name="op" value="cud-reissue" class="btn btn-default btn-xs" data-name="[% d.name | html %]"
+                onclick="return confirm('Give '+this.dataset.name+' new keys and up-to-date settings? Its current setup stops working until the new QR code or file is imported.');">Reissue</button>
+              <input type="hidden" name="reason" value="">
+              <button type="submit" name="op" value="cud-revoke" class="btn btn-danger btn-xs" data-name="[% d.name | html %]"
+                onclick="var r=prompt('Revoke '+this.dataset.name+'? It will stop connecting at once. Reason (optional):','');if(r===null)return false;this.form.reason.value=r;">Revoke</button>
+            </form>
+          [% ELSIF d.revoke_reason %]<span class="tp-hint">[% d.revoke_reason | html %]</span>[% END %]
+          </td>
+        </tr>
+      [% END %]
+      </tbody>
+    </table>
+    </div>
+    [% ELSE %]
+      <p class="tp-hint">No devices yet.[% IF can_add && add_libraries.size %] Add one above to get its QR code.[% END %]</p>
+    [% END %]
+    <p><a href="/cgi-bin/koha/plugins/run.pl?class=[% CLASS | uri %]&amp;method=tool[% UNLESS show_all %]&amp;all=1[% END %]">[% IF show_all %]Show active devices only[% ELSE %]Show revoked and expired devices too[% END %]</a></p>
+  </section>
+
+  <section class="tp-card">
+    <h2>Recent connections</h2>
+    [% PROCESS conn_table rows = connections %]
+    [% IF collecting == 0 %]<p class="tp-hint">The server isn't recording connections yet. Run the helper command from the settings page once to turn it on.</p>[% END %]
+    <p><a href="[% base _ '&view=log' | url %]">Full access log</a></p>
+  </section>
+  [% END %]
+
+  [% IF access == 'all' %]
+  <p><a class="btn btn-default" href="/cgi-bin/koha/plugins/run.pl?class=[% CLASS | uri %]&amp;method=configure">Settings and server checks</a></p>
+  [% END %]
+</div>
+
+[% INCLUDE 'intranet-bottom.inc' %]

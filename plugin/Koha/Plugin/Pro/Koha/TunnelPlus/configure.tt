@@ -1,0 +1,292 @@
+[% INCLUDE 'doc-head-open.inc' %]
+<title>TunnelPlus settings &rsaquo; Plugins &rsaquo; Koha</title>
+[% INCLUDE 'doc-head-close.inc' %]
+</head>
+<body id="plugin_tunnelplus_config" class="tools">
+[% INCLUDE 'header.inc' %]
+[% INCLUDE 'cat-search.inc' %]
+
+<nav id="breadcrumbs" aria-label="Breadcrumb" class="breadcrumb">
+  <ol>
+    <li><a href="/cgi-bin/koha/mainpage.pl">Home</a></li>
+    <li><a href="/cgi-bin/koha/plugins/plugins-home.pl">Plugins</a></li>
+    <li><a href="#" aria-current="page">TunnelPlus settings</a></li>
+  </ol>
+</nav>
+
+<div class="main container-fluid tp">
+  [% page_word = 'settings' %]
+  [% INCLUDE "$PLUGIN_DIR/brand.inc" %]
+
+  [%# ---------------------------------------------------------------- messages %]
+  [% IF errors %]<div class="alert alert-warning">Nothing was saved. Please fix the fields marked below.
+    [% IF errors.subnet_in_use %]<br>The VPN subnet can't change while devices are enrolled. Revoke them first, or keep the current subnet.[% END %]
+    [% IF errors.opt_out_has_devices %]<br>These libraries still have active devices, so they can't leave the VPN yet: [% errors.opt_out_has_devices | html %]. Revoke their devices first.[% END %]
+    [% IF errors.pools_full %]<br>The VPN subnet has no room for another library. Use a larger subnet, such as a /16.[% END %]</div>
+  [% ELSIF setup_error %]<div class="alert alert-warning"><strong>Settings saved, but the server could not be set up:</strong> [% setup_error.message | html %]</div>
+  [% ELSIF setup_result %]<div class="alert alert-success"><strong>The VPN server is set up.</strong> Interface <code>[% setup_result.interface | html %]</code> listens on UDP port [% setup_result.listen_port | html %]; the staff interface will be reachable at [% setup_result.server_ip | html %] over the VPN.
+    [% IF setup_result.peers_cleared %]<br>The subnet changed, so the device list on the server was cleared.[% END %]</div>
+  [% ELSIF saved %]<div class="alert alert-success">Settings saved.</div>[% END %]
+  [% IF lockdown_skipped.size %]<div class="alert alert-warning"><strong>Lockdown was left off for now</strong> (everything else was saved):<ul style="margin:4px 0 0">[% FOREACH b IN lockdown_skipped %]<li>[% b | html %]</li>[% END %]</ul>Tick <em>Locked</em> again once the checks below are green.</div>[% END %]
+  [% IF unlocked %]<div class="alert alert-warning"><strong>Lockdown was turned off from the server</strong> with the unlock command. Staff can log in without the VPN again. Switch lockdown back on below once the VPN works.</div>[% END %]
+  [% IF helper && setup_done && server_access == 0 %]<div class="alert alert-info"><strong>One more step for this version:</strong> press <em>Save and set up server</em> so devices can open the staff interface through the VPN (VPN DNS and firewall rules).</div>[% END %]
+  [% IF test_email == 'sent' %]<div class="alert alert-success">Test email sent to [% settings.admin_email | html %].</div>
+  [% ELSIF test_email %]<div class="alert alert-warning">The test email could not be sent: [% test_email | html %]</div>[% END %]
+  [% IF preflight.emailed %]<div class="alert alert-info">The administrator was emailed the changes listed under Server checks.</div>
+  [% ELSIF preflight.email_error %]<div class="alert alert-warning">The administrator could not be emailed: [% preflight.email_error | html %]</div>[% END %]
+
+  [%# ---------------------------------------------------------------- helper %]
+  <section class="tp-card">
+    <h2>Server helper</h2>
+    [% IF helper %]
+      <p><span class="tp-dot ok"></span><span class="tp-ok">Connected.</span> Helper v[% helper.version | html %] manages the interface <code>[% helper.interface | html %]</code> for this Koha instance.</p>
+      [% IF helper.version != helper_version_wanted %]
+      <p><span class="tp-dot warn"></span>This plugin version needs helper v[% helper_version_wanted | html %]. To update it, run this once on the server. All settings and devices are kept:</p>
+      <pre>[% install_command | html %]</pre>
+      [% END %]
+    [% ELSE %]
+      <p><span class="tp-dot fail"></span><span class="tp-bad">Not connected.</span> [% helper_error.message | html %]</p>
+      <p><strong>One step left on the server.</strong> Koha can't install system software by itself, so someone with root access needs to run this once. Everything it needs came with the plugin, so there's nothing to download or copy:</p>
+      <pre id="tp-install-cmd">[% install_command | html %]</pre>
+      <button type="button" class="btn btn-default btn-xs" onclick="navigator.clipboard.writeText(document.getElementById('tp-install-cmd').textContent);this.textContent='Copied';">Copy command</button>
+      <p class="tp-hint">It installs WireGuard, the TunnelPlus helper, and a sudo rule that lets only this Koha instance use it. It takes about a minute. Then reload this page and press <em>Save and set up server</em>.
+      Save an administrator email below and press <em>Run checks</em> with "Email the administrator" ticked to send them these instructions.</p>
+    [% END %]
+  </section>
+
+  <form method="post" action="/cgi-bin/koha/plugins/run.pl" class="tp-form">
+    [% INCLUDE 'csrf-token.inc' %]
+    <input type="hidden" name="class" value="[% CLASS | html %]">
+    <input type="hidden" name="method" value="configure">
+
+    [%# ---------------------------------------------------------------- server %]
+    <section class="tp-card">
+      <h2>VPN server</h2>
+      <div class="form-group[% IF errors.endpoint_host %] has-error[% END %]">
+        <label for="endpoint_host">Public address</label>
+        <input type="text" class="form-control" id="endpoint_host" name="endpoint_host" value="[% form.endpoint_host | html %]" placeholder="vpn.example.org">
+        <p class="tp-hint">The host name or IP address devices connect to. A host name is best: devices keep working if the IP changes.</p>
+        [% IF errors.endpoint_host %]<p class="tp-err">Enter a host name such as vpn.example.org, or an IPv4 address.</p>[% END %]
+      </div>
+      <div class="form-group[% IF errors.listen_port %] has-error[% END %]">
+        <label for="listen_port">UDP port</label>
+        <input type="number" class="form-control" id="listen_port" name="listen_port" value="[% form.listen_port | html %]" min="1024" max="65535">
+        <p class="tp-hint">Each Koha instance on this server needs its own port. 51820 is WireGuard's usual port.</p>
+        [% IF errors.listen_port %]<p class="tp-err">Use a port from 1024 to 65535.</p>[% END %]
+      </div>
+      <div class="form-group[% IF errors.subnet || errors.subnet_in_use %] has-error[% END %]">
+        <label for="subnet">VPN subnet</label>
+        <input type="text" class="form-control" id="subnet" name="subnet" value="[% form.subnet | html %]" placeholder="10.66.0.0/24">
+        <p class="tp-hint">Private addresses for the VPN. The server takes the first one[% IF server_ip %] ([% server_ip | html %])[% END %], and each participating library gets its own block of 253 addresses. A /16 fits 155 libraries.</p>
+        [% IF errors.subnet %]<p class="tp-err">Use a private network between /16 and /22, written as its first address, such as 10.66.0.0/16.</p>[% END %]
+      </div>
+      <div class="form-group">
+        <label for="upstream_proxy">Firewall or proxy in front of this server</label>
+        <select class="form-control" id="upstream_proxy" name="upstream_proxy">
+          <option value=""[% UNLESS form.upstream_proxy %] selected[% END %]>None: traffic reaches this server directly</option>
+          <option value="bunkerweb"[% IF form.upstream_proxy == 'bunkerweb' %] selected[% END %]>BunkerWeb WAF</option>
+          <option value="cloudflare"[% IF form.upstream_proxy == 'cloudflare' %] selected[% END %]>Cloudflare proxy</option>
+          <option value="other"[% IF form.upstream_proxy == 'other' %] selected[% END %]>Another web firewall or reverse proxy</option>
+        </select>
+        <input type="text" class="form-control" name="upstream_proxy_name" value="[% form.upstream_proxy_name | html %]" placeholder="Who runs it, e.g. your hosting company" style="margin-top:6px">
+        <p class="tp-hint">Web firewalls only carry web traffic. If one is set, the checks and the administrator email explain how to let the VPN's UDP port through.</p>
+      </div>
+      <div class="form-group">
+        <label><input type="checkbox" name="full_tunnel" value="1"[% IF form.full_tunnel %] checked[% END %]> Send all device traffic through the VPN (full tunnel)</label>
+        <p class="tp-hint">Off (recommended): only staff interface traffic uses the VPN, and everything else goes straight to the internet.</p>
+      </div>
+      <div class="form-group[% IF errors.client_allowed_ips %] has-error[% END %]">
+        <label for="client_allowed_ips">Extra networks devices can reach (optional)</label>
+        <input type="text" class="form-control" id="client_allowed_ips" name="client_allowed_ips" value="[% form.client_allowed_ips | html %]" placeholder="192.168.10.0/24">
+        <p class="tp-hint">Comma-separated. Leave empty to give devices the staff interface only.</p>
+        [% IF errors.client_allowed_ips %]<p class="tp-err">Write networks like 192.168.10.0/24, separated by commas.</p>[% END %]
+      </div>
+      <div class="form-group[% IF errors.client_dns %] has-error[% END %]">
+        <label for="client_dns">[% IF form.vpn_dns %]Where the VPN's DNS looks up other names (optional)[% ELSE %]DNS servers for devices (optional)[% END %]</label>
+        <input type="text" class="form-control" id="client_dns" name="client_dns" value="[% form.client_dns | html %]" placeholder="1.1.1.1">
+        <p class="tp-hint">[% IF form.vpn_dns %]Leave empty to use this server's own DNS.[% ELSE %]Leave empty to let devices keep their usual DNS.[% END %]</p>
+        [% IF errors.client_dns %]<p class="tp-err">Enter IPv4 addresses separated by commas.</p>[% END %]
+      </div>
+      <input type="hidden" name="keepalive" value="[% form.keepalive | html %]">
+    </section>
+
+    [%# ---------------------------------------------------------------- staff access %]
+    <section class="tp-card">
+      <h2>Staff interface over the VPN</h2>
+      <div class="form-group[% IF errors.staff_url %] has-error[% END %]">
+        <label for="staff_url">Staff interface address</label>
+        <input type="text" class="form-control" id="staff_url" name="staff_url" value="[% form.staff_url | html %]" placeholder="[% staff_pref_url || 'https://staff.example.org' | html %]">
+        <p class="tp-hint">Leave empty to use Koha's <em>staffClientBaseURL</em> preference[% IF staff_pref_url %] ([% staff_pref_url | html %])[% ELSE %], which is empty[% END %].
+        [% IF staff %]Devices on the VPN reach <strong>[% staff.scheme | html %]://[% staff.host | html %][% IF (staff.tls && staff.port != 443) || (!staff.tls && staff.port != 80) %]:[% staff.port | html %][% END %]</strong> at [% server_ip | html %], inside the tunnel.[% END %]</p>
+        [% IF errors.staff_url %]<p class="tp-err">Enter the staff interface's address with its host name, such as https://staff.example.org.</p>[% END %]
+      </div>
+      <div class="form-group">
+        <label><input type="checkbox" name="vpn_dns" value="1"[% IF form.vpn_dns %] checked[% END %]> Devices use the VPN's DNS (recommended)</label>
+        <p class="tp-hint">The VPN answers the staff interface's name with [% server_ip | html %], so staff keep using the usual link and Koha sees their VPN address. That is what library lockdown needs. Everything else is looked up as normal.</p>
+      </div>
+      [% IF server_access %]<p class="tp-hint"><span class="tp-dot ok"></span>On the server: devices may only reach the staff interface[% IF server_access.vpn_dns %] and the VPN's DNS[% END %] on [% server_ip | html %]; they can't reach each other or anything else on the server[% IF server_access.extra_networks.size %], apart from the extra networks above[% END %].</p>[% END %]
+    </section>
+
+    [%# ---------------------------------------------------------------- libraries %]
+    <section class="tp-card">
+      <h2>Participating libraries</h2>
+      <p class="tp-hint" style="margin-bottom:12px">Only the libraries ticked here use the VPN. Libraries left unticked are not affected in any way: their staff log in exactly as they do today.</p>
+      <table class="table table-condensed">
+        <thead><tr><th style="width:40px"></th><th>Library</th><th>VPN addresses</th><th>Active devices</th><th>Lock staff logins to the VPN</th></tr></thead>
+        <tbody>
+        [% FOREACH l IN libraries %]
+          <tr>
+            <td><input type="checkbox" name="libraries" id="lib_[% l.branchcode | html %]" value="[% l.branchcode | html %]"[% IF participating.${l.branchcode} %] checked[% END %]></td>
+            <td><label for="lib_[% l.branchcode | html %]" style="font-weight:normal;margin:0">[% l.branchname | html %] <span class="tp-hint">([% l.branchcode | html %])</span></label></td>
+            <td>[% IF pools.${l.branchcode} %]<code>[% pools.${l.branchcode} | html %]</code>[% ELSE %]<span class="tp-hint">&ndash;</span>[% END %]</td>
+            <td>[% device_counts.${l.branchcode} || 0 | html %]</td>
+            <td>[% IF participating.${l.branchcode} %]
+              [% lock_blocked = !locked.${l.branchcode} && lockdown_ready.${l.branchcode}.size %]
+              <label style="font-weight:normal;margin:0[% IF lock_blocked %];opacity:.55[% END %]"><input type="checkbox" name="lockdown" value="[% l.branchcode | html %]"[% IF locked.${l.branchcode} %] checked[% END %][% IF lock_blocked %] disabled[% END %]> Locked</label>
+              [% IF lock_blocked %]<div class="tp-hint">Not available yet: [% lockdown_ready.${l.branchcode}.join(' ') | html %]</div>[% END %]
+            [% ELSE %]<span class="tp-hint">&ndash;</span>[% END %]</td>
+          </tr>
+        [% END %]
+        </tbody>
+      </table>
+
+      [% IF can_choose_library.size %]
+      <div class="alert alert-warning" style="margin-top:12px">
+        <strong>[% can_choose_library.size | html %] staff [% IF can_choose_library.size == 1 %]member[% ELSE %]members[% END %] at participating libraries can pick their library on the login screen.</strong>
+        Once the staff interface is locked to the VPN, they could log in from outside it by picking a library that isn't on the VPN.
+        Everyone else is always logged in at their own library, so they have to use the VPN.
+        To close this, remove the <em>loggedinlibrary</em> permission from those who don't need it. Superlibrarians always keep it, and they are your way back in if the VPN is ever down.
+        <ul style="margin:8px 0 0">
+        [% FOREACH p IN can_choose_library %]<li>[% p.name | html %] ([% p.userid | html %], [% p.branchcode | html %])[% IF p.superlibrarian %] &ndash; superlibrarian[% END %]</li>[% END %]
+        </ul>
+      </div>
+      [% END %]
+      [% IF locked.size %]
+      <div class="tp-hint" style="margin:10px 0">
+        <strong>How lockdown works:</strong> for a locked library, Koha only accepts staff logins from that library's VPN addresses (Koha's <em>StaffLoginRestrictLibraryByIP</em>, with the library's IP field set to its VPN block), and the login screen asks staff to pick their library.
+        Anyone who ends up in a locked library another way (Set library, single sign-on) from outside the VPN is signed out on their next page.
+        [% UNLESS restrict_by_ip %]<br><span class="tp-bad">StaffLoginRestrictLibraryByIP is off right now, so lockdown isn't working. Press Save to switch it back on.</span>[% END %]
+        <br><strong>If the VPN is ever down</strong>, a server administrator can let everyone in again with:
+        <pre style="margin-top:6px">[% unlock_command | html %]</pre>
+      </div>
+      [% END %]
+      [% IF stray_library_ips.size %]<div class="alert alert-warning">These libraries already have an IP address in Koha. Koha will enforce it once lockdown is on for any library: [% FOREACH l IN stray_library_ips %][% l.branchname | html %] ([% l.branchip | html %])[% UNLESS loop.last %], [% END %][% END %].</div>[% END %]
+      <p class="tp-hint">Koha's <em>ForceLibrarySelection</em> preference is [% IF force_library_selection %]on: staff must pick a library when they log in[% ELSE %]off[% END %][% IF independent_branches %]. <em>IndependentBranches</em> is on, which hides the library choice at login[% END %].
+      With lockdown on, staff only see libraries they're allowed to log in to from where they are.</p>
+    </section>
+
+    [%# ---------------------------------------------------------------- koha settings %]
+    <section class="tp-card">
+      <h2>Koha settings</h2>
+      <p class="tp-hint" style="margin-bottom:12px">The Koha system preferences that work with the VPN, in one place. Each one is greyed out until the server checks it depends on have passed. TunnelPlus remembers how each was before it changed it, and puts it back if the plugin is disabled or deleted. Changes show in the Activity log.</p>
+      [% vpn_ready = check_ok.staff_reachable && (!form.vpn_dns || check_ok.vpn_dns) %]
+      [% BLOCK readiness %]<div class="tp-hint">[% IF ready %]<span class="tp-dot ok"></span>Ready: [% ok_text | html %][% ELSE %]<span class="tp-dot warn"></span>Not yet: [% wait_text | html %][% END %]</div>[% END %]
+      <div class="form-group">
+        [% sr_on = form.session_restriction_by_ip == '1' || (form.session_restriction_by_ip == '' && session_restriction_now) %]
+        [% UNLESS vpn_ready %]<input type="hidden" name="session_restriction_by_ip" value="[% IF sr_on %]1[% ELSE %]0[% END %]">[% END %]
+        <label[% UNLESS vpn_ready %] style="opacity:.55"[% END %]><input type="checkbox" name="session_restriction_by_ip" value="1"[% IF sr_on %] checked[% END %][% UNLESS vpn_ready %] disabled[% END %]> End a session when its address changes <span class="tp-hint">(SessionRestrictionByIP)</span></label>
+        <p class="tp-hint"><strong>Why:</strong> a signed-in session is tied to the address it started from. Someone who signs in over the VPN and then disconnects is signed out at once, and a stolen session cookie can't be used from anywhere else. Koha's default is on.
+        <strong>When:</strong> once devices reach the staff site through the VPN. Before that, a device that switches between the tunnel and the internet would be signed out each time.</p>
+        [% PROCESS readiness ready = vpn_ready ok_text = 'devices open the staff interface through the VPN.' wait_text = 'the checks below must show that devices on the VPN can open the staff interface (and that the VPN DNS answers).' %]
+      </div>
+      <div class="form-group">
+        [% UNLESS vpn_ready %][% IF form.force_library_selection %]<input type="hidden" name="force_library_selection" value="1">[% END %][% END %]
+        <label[% UNLESS vpn_ready %] style="opacity:.55"[% END %]><input type="checkbox" name="force_library_selection" value="1"[% IF form.force_library_selection %] checked[% END %][% UNLESS vpn_ready %] disabled[% END %]> Staff pick their library at login while lockdown is on <span class="tp-hint">(ForceLibrarySelection)</span></label>
+        <p class="tp-hint"><strong>Why:</strong> the login screen then lists only the libraries a person may use from where they are, so it's obvious when someone isn't on the VPN. Without it, staff are logged in at their home library without being asked; lockdown works either way.
+        <strong>When:</strong> it only takes effect while a library is locked, so it follows lockdown automatically.</p>
+        [% IF vpn_ready %][% PROCESS readiness ready = locked.size ok_text = 'a library is locked, so this is in effect.' wait_text = 'no library is locked yet, so this changes nothing for now.' %]
+        [% ELSE %][% PROCESS readiness ready = 0 wait_text = 'the checks below must show that devices on the VPN can open the staff interface (and that the VPN DNS answers).' %][% END %]
+      </div>
+      <div class="form-group">
+        <label><input type="checkbox" disabled[% IF restrict_by_ip %] checked[% END %]> Restrict staff logins to each library's VPN addresses <span class="tp-hint">(StaffLoginRestrictLibraryByIP, set by lockdown)</span></label>
+        <p class="tp-hint"><strong>Why:</strong> this is the lock itself: Koha only accepts a locked library's staff logins from its VPN addresses.
+        <strong>When:</strong> TunnelPlus switches it on when you lock a library in the table above, and only after three things check out: devices on the VPN can open the staff interface, the VPN DNS answers, and that library has at least one enrolled device. That way nobody is locked out by mistake. It goes off again when no library is locked.</p>
+        [% PROCESS readiness ready = vpn_ready ok_text = 'the server checks pass; lock a library above once its staff have their devices.' wait_text = 'press Save and set up server, then Save and run checks, until the staff interface and VPN DNS checks are green.' %]
+      </div>
+      [% IF independent_branches %]<p class="tp-hint"><strong>IndependentBranches</strong> is on, so Koha hides the library list at login; staff are always logged in at their home library.</p>[% END %]
+    </section>
+
+    [%# ---------------------------------------------------------------- devices %]
+    <section class="tp-card">
+      <h2>Devices</h2>
+      <div class="row">
+        <div class="col-sm-6 form-group[% IF errors.default_expiry_days %] has-error[% END %]">
+          <label for="default_expiry_days">Devices expire after (days)</label>
+          <input type="number" class="form-control" id="default_expiry_days" name="default_expiry_days" value="[% form.default_expiry_days | html %]" min="0">
+          <p class="tp-hint">0 means devices never expire.</p>
+        </div>
+        <div class="col-sm-6 form-group[% IF errors.expiry_warning_days %] has-error[% END %]">
+          <label for="expiry_warning_days">Warn the owner this many days before</label>
+          <input type="number" class="form-control" id="expiry_warning_days" name="expiry_warning_days" value="[% form.expiry_warning_days | html %]" min="0">
+        </div>
+        <div class="col-sm-6 form-group[% IF errors.max_devices_per_user %] has-error[% END %]">
+          <label for="max_devices_per_user">Most devices per staff member</label>
+          <input type="number" class="form-control" id="max_devices_per_user" name="max_devices_per_user" value="[% form.max_devices_per_user | html %]" min="0">
+        </div>
+        <div class="col-sm-6 form-group[% IF errors.max_devices_per_library %] has-error[% END %]">
+          <label for="max_devices_per_library">Most devices per library</label>
+          <input type="number" class="form-control" id="max_devices_per_library" name="max_devices_per_library" value="[% form.max_devices_per_library | html %]" min="0">
+        </div>
+        <div class="col-sm-6 form-group[% IF errors.log_retention_days %] has-error[% END %]">
+          <label for="log_retention_days">Keep connection logs for (days)</label>
+          <input type="number" class="form-control" id="log_retention_days" name="log_retention_days" value="[% form.log_retention_days | html %]" min="1">
+        </div>
+      </div>
+    </section>
+
+    [%# ---------------------------------------------------------------- notifications %]
+    <section class="tp-card">
+      <h2>Administrator notices</h2>
+      <div class="form-group[% IF errors.admin_email %] has-error[% END %]">
+        <label for="admin_email">Administrator email</label>
+        <input type="text" class="form-control" id="admin_email" name="admin_email" value="[% form.admin_email | html %]" placeholder="it@example.org">
+        <p class="tp-hint">Whoever looks after the server, firewall and router. TunnelPlus emails them exact instructions when something outside Koha needs changing, such as forwarding a port on the router. Separate several addresses with commas.</p>
+        [% IF errors.admin_email %]<p class="tp-err">Enter at least one valid email address.</p>[% END %]
+      </div>
+      <div class="form-group">
+        <label for="smtp_server_id">Send email through</label>
+        <select class="form-control" id="smtp_server_id" name="smtp_server_id">
+          <option value="">Koha's default: [% smtp_default | html %]</option>
+          [% FOREACH s IN smtp_servers %]<option value="[% s.id | html %]"[% IF form.smtp_server_id == s.id %] selected[% END %]>[% s.name | html %] ([% s.host | html %]:[% s.port | html %])</option>[% END %]
+        </select>
+      </div>
+    </section>
+
+    <div class="tp-card tp-actions">
+      <button type="submit" name="op" value="cud-save" class="btn btn-default">Save</button>
+      <button type="submit" name="op" value="cud-setup" class="btn btn-primary"[% UNLESS helper %] disabled title="Install the server helper first"[% END %]>Save and set up server</button>
+      <button type="submit" name="op" value="cud-preflight" class="btn btn-default">Save and run checks</button>
+      <label style="font-weight:normal;margin:0"><input type="checkbox" name="email_admin" value="1"> Email the administrator what needs doing</label>
+    </div>
+  </form>
+
+  [%# ---------------------------------------------------------------- checks %]
+  <section class="tp-card">
+    <h2>Server checks</h2>
+    [% IF preflight.checks %]
+      <ul class="tp-checks">
+      [% FOREACH c IN preflight.checks %]
+        <li><span class="tp-dot [% c.status | html %]"></span><strong>[% c.title | html %]</strong>
+          [% IF c.detail %]<div class="tp-hint">[% c.detail | html %]</div>[% END %]
+          [% IF c.admin_action && c.status != 'ok' %]<code>[% c.admin_action | html %]</code>[% END %]
+        </li>
+      [% END %]
+      </ul>
+    [% ELSIF preflight.error %]
+      <p><span class="tp-dot fail"></span>The checks could not run: [% preflight.error.message | html %]</p>
+    [% ELSE %]
+      <p class="tp-hint">No checks have run yet. Press <em>Save and run checks</em>.</p>
+    [% END %]
+    <p class="tp-hint">TunnelPlus also runs these checks every night and emails the administrator when something new needs attention.</p>
+  </section>
+
+  <form method="post" action="/cgi-bin/koha/plugins/run.pl">
+    [% INCLUDE 'csrf-token.inc' %]
+    <input type="hidden" name="class" value="[% CLASS | html %]">
+    <input type="hidden" name="method" value="configure">
+    <input type="hidden" name="op" value="cud-test-email">
+    <button type="submit" class="btn btn-link"[% UNLESS settings.admin_email %] disabled[% END %]>Send a test email to the administrator</button>
+  </form>
+</div>
+
+[% INCLUDE 'intranet-bottom.inc' %]

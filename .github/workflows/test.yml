@@ -1,0 +1,20 @@
+name: test
+on: [push, pull_request]
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y libjson-perl libtemplate-perl
+      - run: cd plugin && prove -I. -It/lib t/
+      - run: cd plugin && ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kpz
+          path: dist/*.kpz
+  helper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s helper/tests -v
+      - run: sh -n helper/install.sh

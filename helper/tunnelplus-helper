@@ -1,0 +1,1353 @@
+#!/usr/bin/python3 -I
+"""tunnelplus-helper: the root side of Koha TunnelPlus.
+
+The Koha plugin runs as the instance user (e.g. library-koha) and can't manage network
+interfaces, so it calls this program through sudo:
+
+    sudo -n /usr/local/sbin/tunnelplus-helper <command>   (JSON request on stdin)
+
+and gets one JSON answer on stdout: {"ok": true, ...} or {"ok": false, "error": ..., "error_code": ...}.
+
+Safety rules this file keeps:
+  * The calling instance comes from SUDO_USER (set by sudo, not by the caller). An instance
+    can only ever touch its own interface, keys and files.
+  * An instance must first be enabled by an administrator with install.sh.
+  * Every value from the plugin is validated here again. Nothing from the request is ever
+    passed to a shell.
+  * Ports and subnets are checked against every other instance on the server.
+
+An administrator can also run it directly as root: tunnelplus-helper --instance NAME status
+"""
+
+import base64
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+VERSION = "0.3.4"
+
+ETC = "/etc/tunnelplus"
+INSTANCES = os.path.join(ETC, "instances")
+STATE = os.path.join(ETC, "state.json")  # what install.sh added, so uninstall removes only that
+SUDOERS_DIR = "/etc/sudoers.d"
+SELF = "/usr/local/sbin/tunnelplus-helper"
+VAR = "/var/lib/tunnelplus"  # per-instance connection logs, written by the collect timer
+UNIT_DIR = "/etc/systemd/system"
+TIMER_UNITS = ("tunnelplus-collect.service", "tunnelplus-collect.timer", "tunnelplus-dns@.service")
+NFT = shutil.which("nft", path="/usr/sbin:/usr/bin:/sbin:/bin") or "/usr/sbin/nft"
+DNSMASQ = "/usr/sbin/dnsmasq"
+UFW = "/usr/sbin/ufw"
+KOHA_MYSQL = "/usr/sbin/koha-mysql"
+KOHA_PLACK = "/usr/sbin/koha-plack"
+SESSION_GAP = 180  # a session ends when no handshake is seen for 3 minutes
+EVENT_KEEP = 14 * 86400  # events the plugin hasn't collected are dropped after two weeks
+WG_DIR = "/etc/wireguard"
+KOHA_SITES = "/etc/koha/sites"
+WG = shutil.which("wg", path="/usr/bin:/usr/sbin:/bin:/sbin") or "/usr/bin/wg"
+WG_QUICK = shutil.which("wg-quick", path="/usr/bin:/usr/sbin:/bin:/sbin") or "/usr/bin/wg-quick"
+SYSTEMCTL = "/usr/bin/systemctl"
+IP = shutil.which("ip", path="/usr/sbin:/usr/bin:/sbin:/bin") or "/usr/sbin/ip"
+MAX_PEERS = 5000
+MAX_INPUT = 2 * 1024 * 1024
+
+INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
+HOST_RE = re.compile(r"^(?=.*[a-z])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", re.I)
+PRIVATE_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")]
+
+
+class Fail(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# ------------------------------------------------------------------ names and validation
+
+def iface_name(instance):
+    """Must match iface_name() in the plugin's Net.pm."""
+    name = "tp-" + instance
+    if len(name) <= 15:
+        return name
+    s = 0
+    for ch in instance:
+        s = (s * 31 + ord(ch)) % 1048576
+    return "tp-%s-%05x" % (instance[:6], s)
+
+
+def valid_key(k):
+    if not isinstance(k, str) or not KEY_RE.match(k):
+        return False
+    try:
+        return len(base64.b64decode(k, validate=True)) == 32
+    except ValueError:
+        return False
+
+
+def valid_host(h):
+    if not isinstance(h, str) or not h or len(h) > 253:
+        return False
+    try:
+        ipaddress.IPv4Address(h)
+        return True
+    except ValueError:
+        return bool(HOST_RE.match(h))
+
+
+def check_port(p):
+    if isinstance(p, str) and p.isdigit():
+        p = int(p)
+    if not isinstance(p, int) or isinstance(p, bool) or not 1024 <= p <= 65535:
+        raise Fail("invalid", "listen_port must be a number from 1024 to 65535")
+    return p
+
+
+def check_subnet(s):
+    try:
+        net = ipaddress.IPv4Network(s, strict=True)
+    except (ValueError, TypeError):
+        raise Fail("invalid", "subnet must be an IPv4 network such as 10.66.0.0/24")
+    if not 16 <= net.prefixlen <= 28:
+        raise Fail("invalid", "subnet must be between /16 and /28")
+    if not any(net.subnet_of(p) for p in PRIVATE_NETS):
+        raise Fail("invalid", "subnet must be a private range (10/8, 172.16/12, 192.168/16 or 100.64/10)")
+    return net
+
+
+def check_peers(peers, net):
+    """Validate the full list of peers the plugin wants on the interface."""
+    if not isinstance(peers, list) or len(peers) > MAX_PEERS:
+        raise Fail("invalid", "peers must be a list of at most %d entries" % MAX_PEERS)
+    server = net.network_address + 1
+    seen_keys, seen_ips, out = set(), set(), []
+    for i, p in enumerate(peers):
+        if not isinstance(p, dict):
+            raise Fail("invalid", "peer %d is not an object" % i)
+        key, ip, psk = p.get("public_key"), p.get("ip"), p.get("preshared_key")
+        if not valid_key(key):
+            raise Fail("invalid", "peer %d has an invalid public key" % i)
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except (ValueError, TypeError):
+            raise Fail("invalid", "peer %d has an invalid address" % i)
+        if addr not in net or addr in (net.network_address, net.broadcast_address, server):
+            raise Fail("invalid", "peer %d address %s is outside this instance's tunnel subnet" % (i, ip))
+        if psk is not None and not valid_key(psk):
+            raise Fail("invalid", "peer %d has an invalid preshared key" % i)
+        if key in seen_keys or str(addr) in seen_ips:
+            raise Fail("invalid", "peer %d repeats a key or address" % i)
+        seen_keys.add(key)
+        seen_ips.add(str(addr))
+        label = re.sub(r"[^A-Za-z0-9 _.@-]", "", str(p.get("label", "")))[:60]
+        out.append({"public_key": key, "ip": str(addr), "preshared_key": psk, "label": label})
+    return out
+
+
+# ------------------------------------------------------------------ who is calling
+
+def koha_sudo_user():
+    """The instance whose Koha user called through sudo, or None for an administrator. Only
+    Koha instance users get a sudo rule for this helper alone (written by install.sh); anyone
+    else who can run it through sudo already has full root rights."""
+    sudo_user = os.environ.get("SUDO_USER") or ""
+    m = re.match(r"^(.+)-koha$", sudo_user)
+    if m and INSTANCE_RE.match(m.group(1)) and os.path.isdir(os.path.join(KOHA_SITES, m.group(1))):
+        return m.group(1)
+    return None
+
+
+def caller_instance(argv):
+    if os.geteuid() != 0:
+        raise Fail("not_root", "tunnelplus-helper must run as root (through sudo)")
+    m = koha_sudo_user()
+    if m:
+        instance = m
+    elif (os.environ.get("SUDO_USER") or "").endswith("-koha"):
+        raise Fail("forbidden", "%s is not the user of a Koha instance on this server" % os.environ["SUDO_USER"])
+    else:
+        # An administrator running it by hand (as root, or with sudo from their own account,
+        # which only full administrators can do) names the instance.
+        if "--instance" not in argv:
+            raise Fail("usage", "run as root with --instance NAME, or through sudo from a Koha instance")
+        instance = argv[argv.index("--instance") + 1] if argv.index("--instance") + 1 < len(argv) else ""
+        if not INSTANCE_RE.match(instance):
+            raise Fail("usage", "invalid instance name")
+    if not os.path.isdir(os.path.join(KOHA_SITES, instance)):
+        raise Fail("forbidden", "no Koha instance named %s on this server" % instance)
+    if not os.path.isfile(registry_path(instance)):
+        raise Fail("not_enabled", "TunnelPlus is not enabled for %s. As root run: install.sh --instance %s" % (instance, instance))
+    return instance
+
+
+# ------------------------------------------------------------------ registry
+
+def registry_path(instance):
+    return os.path.join(INSTANCES, instance + ".json")
+
+
+def load_registry(instance):
+    with open(registry_path(instance)) as f:
+        return json.load(f)
+
+
+def save_registry(instance, data):
+    write_file(registry_path(instance), json.dumps(data, indent=2, sort_keys=True) + "\n", 0o600)
+
+
+def other_instances(instance):
+    out = {}
+    for name in sorted(os.listdir(INSTANCES)):
+        if name.endswith(".json") and name[:-5] != instance:
+            try:
+                with open(os.path.join(INSTANCES, name)) as f:
+                    out[name[:-5]] = json.load(f)
+            except (OSError, ValueError):
+                continue
+    return out
+
+
+def lock():
+    os.makedirs(ETC, mode=0o700, exist_ok=True)
+    fh = open(os.path.join(ETC, ".lock"), "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+
+def write_file(path, content, mode):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tp-")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+# ------------------------------------------------------------------ system helpers
+
+def run(args, stdin=None, check=True):
+    r = subprocess.run(args, input=stdin, capture_output=True, text=True, timeout=20)
+    if check and r.returncode != 0:
+        last = ((r.stderr or r.stdout or "").strip().splitlines() or [""])[-1]
+        raise Fail("system", "%s failed: %s" % (os.path.basename(args[0]), last))
+    return r
+
+
+def have_wireguard():
+    return os.access(WG, os.X_OK) and os.access(WG_QUICK, os.X_OK)
+
+
+def iface_up(iface):
+    return os.path.isdir("/sys/class/net/" + iface)
+
+
+def local_addresses():
+    addrs = set()
+    try:
+        r = run([IP, "-j", "addr"], check=False)
+        for link in json.loads(r.stdout or "[]"):
+            for a in link.get("addr_info", []):
+                addrs.add(a.get("local"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return addrs
+
+
+def routes_overlapping(net, own_iface):
+    hits = []
+    try:
+        r = run([IP, "-j", "-4", "route"], check=False)
+        for rt in json.loads(r.stdout or "[]"):
+            dst = rt.get("dst")
+            if not dst or dst == "default" or rt.get("dev") == own_iface:
+                continue
+            try:
+                if ipaddress.ip_network(dst, strict=False).overlaps(net):
+                    hits.append("%s on %s" % (dst, rt.get("dev")))
+            except ValueError:
+                continue
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return hits
+
+
+def udp_port_in_use(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("0.0.0.0", port))
+        return False
+    except OSError:
+        return True
+    finally:
+        s.close()
+
+
+# ------------------------------------------------------------------ cloud hosting
+
+IMDS = "http://169.254.169.254/latest/"
+
+
+def ec2_metadata(timeout=1.0):
+    """AWS EC2 instance metadata through IMDSv2, or None when not on EC2.
+    Never goes through a proxy, and gives up within about a second elsewhere."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def call(path, method="GET", headers=None):
+        req = urllib.request.Request(IMDS + path, method=method, headers=headers or {})
+        with opener.open(req, timeout=timeout) as r:
+            return r.read().decode().strip()
+
+    try:
+        token = call("api/token", "PUT", {"X-aws-ec2-metadata-token-ttl-seconds": "60"})
+    except Exception:
+        return None
+    hdr = {"X-aws-ec2-metadata-token": token}
+
+    def get(path):
+        try:
+            return call("meta-data/" + path, headers=hdr)
+        except Exception:
+            return None
+
+    meta = {"instance_id": get("instance-id"), "region": get("placement/region"),
+            "local_ipv4": get("local-ipv4"), "public_ipv4": get("public-ipv4")}
+    mac = get("mac")
+    sgs = get("network/interfaces/macs/%s/security-group-ids" % mac) if mac else None
+    meta["security_groups"] = [g for g in (sgs or "").split() if re.match(r"^sg-[0-9a-f]+$", g)]
+    return meta if meta["instance_id"] else None
+
+
+def ec2_checks(meta, host, resolved, port, handshake_seen=False):
+    """Checks for a server on AWS EC2. EC2 never puts the public IP on the server itself: AWS
+    translates it to the private address, so no port forwarding is needed, only a security group
+    rule. A public IP that isn't an Elastic IP changes whenever the instance stops and starts."""
+    out = []
+    port = port or "(the VPN port)"
+    where = "%s in %s" % (meta.get("instance_id"), meta.get("region") or "AWS")
+    groups = " or ".join(meta.get("security_groups") or []) or "this instance's security group"
+    if handshake_seen:
+        out.append({"id": "ec2_security_group", "status": "ok",
+                    "title": "AWS EC2: UDP port %s is open (devices have connected)" % port,
+                    "detail": "This server is EC2 instance %s." % where, "admin_action": ""})
+    else:
+        # Security groups can't be read from inside the instance, so this is a reminder until the
+        # first device connects, which proves the port is open.
+        out.append({"id": "ec2_security_group", "status": "info",
+                    "title": "AWS EC2: make sure the security group allows UDP port %s" % port,
+                    "detail": "This server is EC2 instance %s. Security group rules can't be read from inside the server, "
+                              "so this is confirmed automatically once the first device connects." % where,
+                    "admin_action": "If it isn't there yet: in the EC2 console, open Security Groups > %s > Edit inbound rules and add: "
+                                    "Type Custom UDP, Port %s, Source 0.0.0.0/0 (and ::/0 for IPv6). "
+                                    "If a network ACL is used on the subnet, allow the same UDP port there." % (groups, port)})
+    public = meta.get("public_ipv4")
+    if not public:
+        out.append({"id": "ec2_public_ip", "status": "fail",
+                    "title": "AWS EC2: this instance has no public IPv4 address",
+                    "detail": "Its private address %s can't be reached from the internet." % meta.get("local_ipv4"),
+                    "admin_action": "Allocate an Elastic IP in the EC2 console (Network & Security > Elastic IPs) "
+                                    "and associate it with instance %s." % meta.get("instance_id")})
+        return out
+    if host and not resolved:
+        out.append({"id": "ec2_endpoint", "status": "fail", "title": "%s does not resolve" % host,
+                    "detail": "", "admin_action": "Create a DNS A record for %s pointing to %s, this instance's public IP." % (host, public)})
+    elif host and public not in resolved:
+        out.append({"id": "ec2_endpoint", "status": "fail",
+                    "title": "%s does not point at this instance's public IP (%s)" % (host, public),
+                    "detail": "It resolves to %s. Use the public address, not the private one (%s)." % (", ".join(resolved), meta.get("local_ipv4")),
+                    "admin_action": "Point the DNS A record for %s at %s." % (host, public)})
+    else:
+        out.append({"id": "ec2_endpoint", "status": "ok",
+                    "title": "%s points at this instance's public IP (%s)" % (host or "The VPN address", public),
+                    "detail": "AWS passes it to the private address %s; no port forwarding is needed." % meta.get("local_ipv4"),
+                    "admin_action": ""})
+    out.append({"id": "ec2_elastic_ip", "status": "info",
+                "title": "AWS EC2: keep the public IP from changing",
+                "detail": "A plain EC2 public IP changes every time the instance stops and starts, and every device would stop connecting. "
+                          "An Elastic IP stays the same. (Instance metadata can't tell which kind %s is.)" % public,
+                "admin_action": "If %s is not already an Elastic IP: allocate one and associate it with %s, then update the DNS record for %s."
+                                % (public, meta.get("instance_id"), host or "the VPN address")})
+    return out
+
+
+# ------------------------------------------------------------------ config file
+
+def render_conf(instance, reg, peers, private_key):
+    net = ipaddress.IPv4Network(reg["subnet"])
+    lines = [
+        "# Managed by Koha TunnelPlus for the Koha instance %s." % instance,
+        "# Changes made here are overwritten. Use the plugin in the Koha staff interface.",
+        "[Interface]",
+        "Address = %s/%d" % (net.network_address + 1, net.prefixlen),
+        "ListenPort = %d" % reg["listen_port"],
+        "PrivateKey = " + private_key,
+        "SaveConfig = false",
+    ]
+    if reg.get("access") and os.access(NFT, os.X_OK):
+        # The firewall table lives and dies with the interface, so it survives reboots and
+        # disappears when the VPN is stopped.
+        # "|| true": if the rules can't load, the VPN still comes up and the checks say why.
+        lines += ["PostUp = %s -f %s || true" % (NFT, nft_path(instance)),
+                  "PostDown = %s delete table inet %s" % (NFT, nft_table(instance))]
+    for p in peers:
+        lines += ["", "[Peer]"]
+        if p.get("label"):
+            lines.append("# " + p["label"])
+        lines.append("PublicKey = " + p["public_key"])
+        if p.get("preshared_key"):
+            lines.append("PresharedKey = " + p["preshared_key"])
+        lines.append("AllowedIPs = %s/32" % p["ip"])
+    return "\n".join(lines) + "\n"
+
+
+def conf_path(instance):
+    return os.path.join(WG_DIR, iface_name(instance) + ".conf")
+
+
+def key_path(instance):
+    return os.path.join(WG_DIR, iface_name(instance) + ".key")
+
+
+def server_private_key(instance):
+    with open(key_path(instance)) as f:
+        return f.read().strip()
+
+
+def server_public_key(instance):
+    return run([WG, "pubkey"], stdin=server_private_key(instance) + "\n").stdout.strip()
+
+
+def sync_interface(instance):
+    """Apply the config file to the running interface without dropping connected peers."""
+    iface = iface_name(instance)
+    if not iface_up(iface):
+        run([SYSTEMCTL, "restart", "wg-quick@" + iface])
+        return
+    stripped = run([WG_QUICK, "strip", iface]).stdout
+    fd, tmp = tempfile.mkstemp(dir=WG_DIR, prefix=".tp-sync-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(stripped)
+        run([WG, "syncconf", iface, tmp])
+    finally:
+        os.unlink(tmp)
+
+
+# ------------------------------------------------------------------ staff access through the tunnel
+# Devices reach the staff interface on the server's tunnel address (e.g. 10.66.0.1), so Koha
+# sees their VPN address and can lock a library's logins to it. Three pieces make that work,
+# all per instance and all removed with it:
+#   * DNS: a small dnsmasq bound to the tunnel address answers the staff interface's name with
+#     the tunnel address and forwards everything else. Devices get it as their DNS server.
+#   * Firewall: an nftables table that lets devices reach only DNS, the staff interface's web
+#     ports and ping on the tunnel address; devices can't reach each other, other instances'
+#     VPNs or anything else on the server. Optional extra networks and full tunnel are opened
+#     here too.
+#   * UFW: if UFW is active, rules allowing those ports in on this interface only.
+
+def nft_table(instance):
+    return "tunnelplus_" + iface_name(instance).replace("-", "_")
+
+
+def nft_path(instance):
+    return os.path.join(ETC, "nft", iface_name(instance) + ".nft")    # what VPN devices may reach
+
+
+def dns_path(instance):
+    return os.path.join(ETC, "dns", iface_name(instance) + ".conf")    # answers the staff name
+
+
+def dns_unit(instance):
+    return "tunnelplus-dns@%s.service" % iface_name(instance)
+
+
+def check_access(req):
+    """Validate the staff-access part of a setup request. Returns the dict stored in the registry."""
+    host = req.get("staff_host") or None
+    if host is not None:
+        host = str(host).lower()
+        if not HOST_RE.match(host):
+            raise Fail("invalid", "staff_host is not a valid host name")
+    ports = req.get("staff_ports") or []
+    if not isinstance(ports, list) or len(ports) > 4:
+        raise Fail("invalid", "staff_ports must be a list of up to 4 ports")
+    clean_ports = []
+    for p in ports:
+        if not isinstance(p, int) or isinstance(p, bool) or not 1 <= p <= 65535:
+            raise Fail("invalid", "invalid staff port %r" % (p,))
+        if p not in clean_ports:
+            clean_ports.append(p)
+    upstream = req.get("upstream_dns") or []
+    if not isinstance(upstream, list) or len(upstream) > 3:
+        raise Fail("invalid", "upstream_dns must be a list of up to 3 addresses")
+    for a in upstream:
+        try:
+            ipaddress.IPv4Address(a)
+        except (ValueError, TypeError):
+            raise Fail("invalid", "invalid upstream DNS server %r" % (a,))
+    extra = req.get("extra_networks") or []
+    if not isinstance(extra, list) or len(extra) > 20:
+        raise Fail("invalid", "extra_networks must be a list of up to 20 networks")
+    nets = []
+    for n in extra:
+        try:
+            nets.append(str(ipaddress.IPv4Network(n, strict=False)))
+        except (ValueError, TypeError):
+            raise Fail("invalid", "invalid network %r" % (n,))
+    vpn_dns = bool(req.get("vpn_dns")) and host is not None
+    return {"staff_host": host, "staff_ports": sorted(clean_ports), "staff_tls": bool(req.get("staff_tls")),
+            "vpn_dns": vpn_dns, "upstream_dns": upstream, "extra_networks": nets,
+            "full_tunnel": bool(req.get("full_tunnel"))}
+
+
+def render_nft(instance, reg):
+    a = reg["access"]
+    iface = iface_name(instance)
+    net = ipaddress.IPv4Network(reg["subnet"])
+    sip = net.network_address + 1
+    table = nft_table(instance)
+    tcp = sorted(set(a["staff_ports"] + ([53] if a["vpn_dns"] else [])))
+    rule = lambda r: "        " + r
+    inp = [rule('iifname "%s" ct state established,related accept' % iface),
+           rule('iifname "%s" ip daddr %s icmp type echo-request accept' % (iface, sip))]
+    if a["vpn_dns"]:
+        inp.append(rule('iifname "%s" ip daddr %s udp dport 53 accept' % (iface, sip)))
+    if tcp:
+        inp.append(rule('iifname "%s" ip daddr %s tcp dport { %s } accept' % (iface, sip, ", ".join(map(str, tcp)))))
+    inp.append(rule('iifname "%s" drop' % iface))
+    fwd = [rule('iifname "%s" oifname "%s" drop' % (iface, iface)),
+           rule('oifname "%s" ct state established,related accept' % iface),
+           rule('oifname "%s" drop' % iface)]
+    if a["extra_networks"]:
+        fwd.append(rule('iifname "%s" ip daddr { %s } accept' % (iface, ", ".join(a["extra_networks"]))))
+    if a["full_tunnel"]:
+        fwd.append(rule('iifname "%s" oifname != "tp-*" accept' % iface))
+    fwd.append(rule('iifname "%s" drop' % iface))
+    out = [
+        "# Managed by Koha TunnelPlus for the Koha instance %s. Loaded when %s comes up." % (instance, iface),
+        "table inet %s" % table,
+        "delete table inet %s" % table,
+        "table inet %s {" % table,
+        "    chain input {",
+        "        type filter hook input priority filter; policy accept;",
+    ] + inp + [
+        "    }",
+        "    chain forward {",
+        "        type filter hook forward priority filter; policy accept;",
+    ] + fwd + ["    }"]
+    if a["extra_networks"] or a["full_tunnel"]:
+        out += ["    chain postrouting {",
+                "        type nat hook postrouting priority srcnat; policy accept;",
+                rule('ip saddr %s oifname != "%s" masquerade' % (net, iface)),
+                "    }"]
+    out.append("}")
+    return "\n".join(out) + "\n"
+
+
+def render_dns(instance, reg):
+    a = reg["access"]
+    sip = ipaddress.IPv4Network(reg["subnet"]).network_address + 1
+    lines = [
+        "# Managed by Koha TunnelPlus for the Koha instance %s." % instance,
+        "# Answers %s with the VPN address for devices on %s; forwards everything else." % (a["staff_host"], iface_name(instance)),
+        "listen-address=%s" % sip,
+        "bind-dynamic",
+        "port=53",
+        "no-hosts",
+        "pid-file=",
+        "domain-needed",
+        "bogus-priv",
+        "cache-size=1000",
+        # dnsmasq answers its own names with a TTL of 0 by default, which makes some clients
+        # (macOS, browsers) ask again constantly and sometimes ask another resolver instead.
+        "local-ttl=300",
+        "host-record=%s,%s" % (a["staff_host"], sip),
+        # Never forward anything about the staff name. Without this, dnsmasq answers A itself
+        # but forwards AAAA, so a device with IPv6 gets the public (e.g. Cloudflare) IPv6
+        # address and its browser goes around the VPN.
+        "local=/%s/" % a["staff_host"],
+        # Apple's documented signal for networks: when these names don't exist, iCloud Private
+        # Relay (and Safari's "hide IP address") stays off while the device is on the VPN.
+        # Otherwise Safari looks names up and connects through Apple's relays, around the VPN.
+        "local=/mask.icloud.com/",
+        "local=/mask-h2.icloud.com/",
+        # Firefox's canary domain: "no such name" keeps its automatic DNS over HTTPS off on this
+        # network, so it uses the VPN's DNS like everything else.
+        "local=/use-application-dns.net/",
+    ]
+    if a["upstream_dns"]:
+        lines.append("no-resolv")
+        lines += ["server=%s" % u for u in a["upstream_dns"]]
+    elif os.path.exists("/run/systemd/resolve/resolv.conf"):
+        lines.append("resolv-file=/run/systemd/resolve/resolv.conf")
+    return "\n".join(lines) + "\n"
+
+
+def ufw_active():
+    if not os.access(UFW, os.X_OK):
+        return False
+    return "Status: active" in run([UFW, "status"], check=False).stdout
+
+
+def wanted_ufw_rules(reg):
+    a = reg.get("access") or {}
+    rules = [["tcp", p] for p in a.get("staff_ports", [])]
+    if a.get("vpn_dns"):
+        rules += [["udp", 53], ["tcp", 53]]
+    return rules
+
+
+def sync_ufw(instance, reg, wanted):
+    """Add or remove this interface's UFW rules. reg["ufw_rules"] remembers what was added, so
+    only those are ever removed. Nothing is added while UFW is off; preflight says what to add
+    if it's turned on later."""
+    have = reg.get("ufw_rules", [])
+    if not ufw_active():
+        wanted = []
+    for r in [r for r in have if r not in wanted]:
+        run([UFW, "delete"] + _ufw_args_for(instance, reg["subnet"], r), check=False)
+    for r in [r for r in wanted if r not in have]:
+        run([UFW] + _ufw_args_for(instance, reg["subnet"], r) + ["comment", "Koha TunnelPlus " + instance], check=False)
+    reg["ufw_rules"] = wanted
+
+
+def _ufw_args_for(instance, subnet, rule):
+    proto, port = rule
+    sip = ipaddress.IPv4Network(subnet).network_address + 1
+    return ["allow", "in", "on", iface_name(instance), "to", str(sip), "port", str(port), "proto", proto]
+
+
+def apply_access(instance, reg):
+    """Write the firewall and DNS files and make the running system match them."""
+    a = reg.get("access")
+    if not a:
+        return
+    os.makedirs(os.path.dirname(nft_path(instance)), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(dns_path(instance)), mode=0o755, exist_ok=True)
+    have_nft = os.access(NFT, os.X_OK)
+    if have_nft:
+        write_file(nft_path(instance), render_nft(instance, reg), 0o600)
+        if iface_up(iface_name(instance)):
+            run([NFT, "-f", nft_path(instance)])
+    unit = dns_unit(instance)
+    if a["vpn_dns"] and os.access(DNSMASQ, os.X_OK) and os.path.exists(os.path.join(UNIT_DIR, "tunnelplus-dns@.service")):
+        write_file(dns_path(instance), render_dns(instance, reg), 0o644)
+        run([SYSTEMCTL, "enable", unit], check=False)
+        if iface_up(iface_name(instance)):
+            run([SYSTEMCTL, "restart", unit], check=False)
+    else:
+        run([SYSTEMCTL, "disable", "--now", unit], check=False)
+        if os.path.exists(dns_path(instance)):
+            os.unlink(dns_path(instance))
+    sync_ufw(instance, reg, wanted_ufw_rules(reg))
+
+
+def load_firewall(instance):
+    """Load this instance's firewall table now. Returns None, or the error text."""
+    if not (os.access(NFT, os.X_OK) and os.path.exists(nft_path(instance)) and iface_up(iface_name(instance))):
+        return None
+    r = run([NFT, "-f", nft_path(instance)], check=False)
+    return None if r.returncode == 0 else ((r.stderr or r.stdout or "").strip()[-400:] or "nft exit %d" % r.returncode)
+
+
+def remove_access(instance, reg):
+    run([SYSTEMCTL, "disable", "--now", dns_unit(instance)], check=False)
+    if os.access(NFT, os.X_OK):
+        run([NFT, "delete", "table", "inet", nft_table(instance)], check=False)
+    for p in (nft_path(instance), dns_path(instance)):
+        if os.path.exists(p):
+            os.unlink(p)
+    if reg.get("ufw_rules") and reg.get("subnet"):
+        for r in reg["ufw_rules"]:
+            run([UFW, "delete"] + _ufw_args_for(instance, reg["subnet"], r), check=False)
+        reg["ufw_rules"] = []
+
+
+def dns_query(server, name, port=53, timeout=2.0, qtype=1):
+    """One A query over UDP. Returns (rcode, [addresses]). No third-party modules on purpose."""
+    import random
+    import struct
+    qid = random.randint(0, 65535)
+    q = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+    for label in name.rstrip(".").split("."):
+        q += bytes([len(label)]) + label.encode("ascii")
+    q += b"\0" + struct.pack(">HH", qtype, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(q, (server, port))
+        data = s.recv(4096)
+    finally:
+        s.close()
+    _, flags, qd, an = struct.unpack(">HHHH", data[:8])
+    pos = 12
+
+    def skip(pos):
+        while True:
+            n = data[pos]
+            if n == 0:
+                return pos + 1
+            if n & 0xC0 == 0xC0:
+                return pos + 2
+            pos += n + 1
+    for _ in range(qd):
+        pos = skip(pos) + 4
+    out = []
+    for _ in range(an):
+        pos = skip(pos)
+        t, _c, _ttl, rdlen = struct.unpack(">HHIH", data[pos:pos + 10])
+        pos += 10
+        if t == 1 and rdlen == 4:
+            out.append(socket.inet_ntoa(data[pos:pos + 4]))
+        elif t == 28 and rdlen == 16:
+            out.append(socket.inet_ntop(socket.AF_INET6, data[pos:pos + 16]))
+        pos += rdlen
+    return flags & 0xF, out
+
+
+def probe_staff(ip, host, port, tls, timeout=4.0):
+    """Can a device on the VPN open the staff interface? Returns (status, title, detail)."""
+    import ssl
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+    except OSError as e:
+        return ("refused", "Nothing answers on port %d at the VPN address" % port, str(e))
+    try:
+        if tls:
+            ctx = ssl.create_default_context()
+            try:
+                sock = ctx.wrap_socket(sock, server_hostname=host)
+            except ssl.SSLCertVerificationError as e:
+                return ("cert", "The certificate the server gives for %s isn't valid there" % host, e.verify_message or str(e))
+            except (ssl.SSLError, OSError) as e:
+                return ("notls", "Port %d at the VPN address doesn't speak HTTPS" % port, str(e))
+        sock.settimeout(timeout)
+        sock.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: TunnelPlus-check\r\n\r\n" % host).encode())
+        first = sock.recv(256).decode("latin-1", "replace").split("\r\n")[0]
+        if not first.startswith("HTTP/"):
+            return ("nohttp", "Port %d at the VPN address doesn't answer like a web server" % port, first[:80])
+        return ("ok", first, "")
+    except OSError as e:
+        return ("nohttp", "The web server at the VPN address didn't answer", str(e))
+    finally:
+        sock.close()
+
+
+def access_checks(instance, reg, add):
+    a = reg.get("access")
+    if not a or "subnet" not in reg:
+        return
+    iface = iface_name(instance)
+    sip = str(ipaddress.IPv4Network(reg["subnet"]).network_address + 1)
+    up = iface_up(iface)
+
+    if not os.access(NFT, os.X_OK):
+        add("vpn_firewall", "warn", "nftables is not installed, so VPN devices aren't limited to the staff interface",
+            action="Run the TunnelPlus install command on the server again; it installs nftables.")
+    elif up:
+        r = run([NFT, "list", "table", "inet", nft_table(instance)], check=False)
+        reloaded = False
+        if r.returncode != 0 and os.path.exists(nft_path(instance)):
+            err = load_firewall(instance)    # missing (e.g. after someone flushed nftables): put it back
+            reloaded = err is None
+        if r.returncode == 0 or reloaded:
+            add("vpn_firewall", "ok", "VPN devices can only reach the staff interface, not each other or the rest of the server",
+                "The rules were missing and have been loaded again." if reloaded else "")
+        elif not os.path.exists(nft_path(instance)):
+            add("vpn_firewall", "fail", "The VPN firewall rules have not been written yet",
+                action="Press Save and set up server in the TunnelPlus settings.")
+        else:
+            add("vpn_firewall", "fail", "The VPN firewall rules could not be loaded",
+                "nft says: " + err,
+                "Send this to the TunnelPlus maintainer: sudo nft -c -f %s; journalctl -u wg-quick@%s -n 30 --no-pager" % (nft_path(instance), iface))
+
+    if ufw_active():
+        missing = [r for r in wanted_ufw_rules(reg) if r not in reg.get("ufw_rules", [])]
+        if missing:
+            add("vpn_ufw", "fail", "UFW was turned on after setup and blocks the staff interface on the VPN",
+                action="; ".join("sudo ufw " + " ".join(_ufw_args_for(instance, reg["subnet"], r)) for r in missing)
+                + " (or press Save and set up server in the plugin, which adds them).")
+
+    host = a.get("staff_host")
+    if not host:
+        add("staff_host", "warn", "The staff interface's address is not known",
+            "Koha's staffClientBaseURL preference is empty and no staff address is set in TunnelPlus.",
+            "Fill in staffClientBaseURL in Koha's system preferences, or the staff interface address in the TunnelPlus settings.")
+        return
+
+    if a.get("vpn_dns") and up:
+        dns_ok = os.access(DNSMASQ, os.X_OK) and os.path.exists(os.path.join(UNIT_DIR, "tunnelplus-dns@.service"))
+        if not dns_ok:
+            add("vpn_dns", "fail", "The VPN's DNS service is not installed",
+                action="Run the TunnelPlus install command on the server again; it installs dnsmasq-base and the DNS service.")
+        else:
+            try:
+                rcode, ips = dns_query(sip, host)
+            except OSError as e:
+                rcode, ips = None, []
+                err = str(e)
+            try:
+                _, v6 = dns_query(sip, host, qtype=28)
+            except OSError:
+                v6 = []
+            if ips == [sip] and v6:
+                add("vpn_dns", "fail", "On the VPN, %s also has public IPv6 addresses" % host,
+                    "Answer to AAAA: %s. Devices with IPv6 could reach the staff interface around the VPN." % ", ".join(v6),
+                    "Run the TunnelPlus server command again, then press Save and set up server.")
+            elif ips == [sip]:
+                add("vpn_dns", "ok", "On the VPN, %s points at the VPN address %s (and has no IPv6 address)" % (host, sip))
+            else:
+                add("vpn_dns", "fail", "The VPN's DNS service is not answering for %s" % host,
+                    "Answer: %s" % (", ".join(ips) or ("no reply" if rcode is None else "rcode %s" % rcode)),
+                    "sudo systemctl restart %s, then check: journalctl -u %s" % (dns_unit(instance), dns_unit(instance)))
+
+    if up:
+        for port in (a["staff_ports"][-1:] if a["staff_tls"] else a["staff_ports"][:1]):
+            tls = a["staff_tls"] and port != 80
+            status, title, detail = probe_staff(sip, host, port, tls)
+            if status == "ok":
+                add("staff_reachable", "ok", "Devices on the VPN can open the staff interface (%s://%s)" % ("https" if tls else "http", host),
+                    "Answer from %s port %d: %s" % (sip, port, title))
+            elif status in ("refused", "notls") and tls:
+                add("staff_reachable", "fail", title,
+                    "Devices on the VPN skip any WAF or proxy and talk to this server directly, so the server itself has to "
+                    "serve %s over HTTPS. If a WAF or proxy handles HTTPS for you today, the server has no certificate of its own. (%s)" % (host, detail),
+                    "Give this server a certificate for %s, for example: sudo apt install certbot python3-certbot-apache && "
+                    "sudo certbot --apache -d %s. If your hosting company manages certificates, ask them to install one on the server too." % (host, host))
+            elif status == "cert":
+                add("staff_reachable", "fail", title, detail,
+                    "Install a certificate for %s on this server's web server, for example: sudo certbot --apache -d %s" % (host, host))
+            else:
+                add("staff_reachable", "fail", title, detail,
+                    "Make sure Apache listens on all addresses (Listen %d, not Listen <public IP>:%d) and serves %s." % (port, port, host))
+# WireGuard only reports each peer's latest handshake, which a connected device renews every
+# two minutes. A timer runs "collect" every minute and turns those into sessions: a session runs
+# from the first handshake until no handshake has been seen for three minutes. Finished sessions
+# go into an event list that the plugin fetches with "connections" and stores in Koha.
+
+def var_dir(instance):
+    return os.path.join(VAR, instance)
+
+
+def load_sessions(instance):
+    try:
+        with open(os.path.join(var_dir(instance), "sessions.json")) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    data.setdefault("open", {})
+    data.setdefault("events", [])
+    data.setdefault("next_id", 1)
+    return data
+
+
+def save_sessions(instance, data):
+    os.makedirs(var_dir(instance), mode=0o700, exist_ok=True)
+    write_file(os.path.join(var_dir(instance), "sessions.json"), json.dumps(data, sort_keys=True), 0o600)
+
+
+def update_sessions(data, peers, now):
+    """Pure: fold one sample of peers (public_key, endpoint, latest_handshake, rx_bytes, tx_bytes)
+    into the open sessions, closing the ones that went quiet. Returns the data."""
+    open_ = data["open"]
+    for p in peers:
+        hs = p.get("latest_handshake") or 0
+        if not hs:
+            continue
+        key = p["public_key"]
+        cur = open_.get(key)
+        if cur and hs - cur["last_seen"] > SESSION_GAP:
+            _close(data, key)
+            cur = None
+        if not cur:
+            if now - hs > SESSION_GAP:
+                continue  # an old handshake, not a live connection
+            open_[key] = {"public_key": key, "started": hs, "last_seen": hs, "endpoint": p.get("endpoint"),
+                          "rx0": p.get("rx_bytes", 0), "tx0": p.get("tx_bytes", 0),
+                          "rx": p.get("rx_bytes", 0), "tx": p.get("tx_bytes", 0)}
+        else:
+            cur.update({"last_seen": max(cur["last_seen"], hs), "rx": p.get("rx_bytes", 0), "tx": p.get("tx_bytes", 0)})
+            if p.get("endpoint"):
+                cur["endpoint"] = p["endpoint"]
+    for key in [k for k, v in open_.items() if now - v["last_seen"] > SESSION_GAP]:
+        _close(data, key)
+    data["events"] = [e for e in data["events"] if now - e["last_seen"] < EVENT_KEEP]
+    return data
+
+
+def _close(data, key):
+    s = data["open"].pop(key)
+    data["events"].append(_session_record(s, data["next_id"]))
+    data["next_id"] += 1
+
+
+def _session_record(s, sid=None):
+    rx = max(0, s["rx"] - s["rx0"]) if s["rx"] >= s["rx0"] else s["rx"]  # counters reset when the interface restarts
+    tx = max(0, s["tx"] - s["tx0"]) if s["tx"] >= s["tx0"] else s["tx"]
+    return {"id": sid, "public_key": s["public_key"], "started": s["started"], "last_seen": s["last_seen"],
+            "endpoint": s.get("endpoint"), "rx_bytes": rx, "tx_bytes": tx}
+
+
+def cmd_collect(instance, req):
+    """Run by the timer as root for every instance: tunnelplus-helper --all collect."""
+    if koha_sudo_user():
+        raise Fail("forbidden", "collect is run by the system timer only")
+    names = [n[:-5] for n in sorted(os.listdir(INSTANCES)) if n.endswith(".json")] if os.path.isdir(INSTANCES) else []
+    done = []
+    for name in names:
+        iface = iface_name(name)
+        if not iface_up(iface) or not have_wireguard():
+            continue
+        r = run([WG, "show", iface, "dump"], check=False)
+        peers = []
+        for row in [l.split("\t") for l in r.stdout.splitlines()][1:]:
+            if len(row) >= 8:
+                peers.append({"public_key": row[0], "endpoint": None if row[2] == "(none)" else row[2],
+                              "latest_handshake": int(row[4] or 0), "rx_bytes": int(row[5] or 0), "tx_bytes": int(row[6] or 0)})
+        with lock():
+            save_sessions(name, update_sessions(load_sessions(name), peers, int(time.time())))
+        done.append(name)
+    return {"collected": done}
+
+
+def cmd_connections(instance, req):
+    """Finished sessions the plugin hasn't stored yet, plus the ones still open. The plugin
+    passes the last id it stored ("ack"), and those are dropped here."""
+    ack = req.get("ack") or 0
+    if not isinstance(ack, int) or ack < 0:
+        raise Fail("invalid", "ack must be a number")
+    with lock():
+        data = load_sessions(instance)
+        before = len(data["events"])
+        data["events"] = [e for e in data["events"] if e["id"] > ack]
+        if len(data["events"]) != before:
+            save_sessions(instance, data)
+    return {"closed": data["events"], "open": [_session_record(s) for s in data["open"].values()],
+            "collecting": os.path.exists(os.path.join(UNIT_DIR, "tunnelplus-collect.timer"))}
+
+
+# ------------------------------------------------------------------ commands
+
+def cmd_version(instance, req):
+    return {"version": VERSION, "instance": instance, "interface": iface_name(instance)}
+
+
+def cmd_status(instance, req):
+    reg = load_registry(instance)
+    iface = iface_name(instance)
+    out = {
+        "instance": instance,
+        "interface": iface,
+        "configured": "subnet" in reg,
+        "interface_up": iface_up(iface),
+        "listen_port": reg.get("listen_port"),
+        "subnet": reg.get("subnet"),
+        "public_key": reg.get("public_key"),
+        "access": reg.get("access"),
+        "unlocked_at": reg.get("unlocked_at"),
+        "peers": [],
+        "checked_at": int(time.time()),
+    }
+    if out["interface_up"] and have_wireguard():
+        r = run([WG, "show", iface, "dump"], check=False)
+        rows = [l.split("\t") for l in r.stdout.splitlines()]
+        for row in rows[1:]:  # first row is the interface itself
+            if len(row) < 8:
+                continue
+            out["peers"].append({
+                "public_key": row[0],
+                "endpoint": None if row[2] == "(none)" else row[2],
+                "allowed_ips": row[3],
+                "latest_handshake": int(row[4] or 0),
+                "rx_bytes": int(row[5] or 0),
+                "tx_bytes": int(row[6] or 0),
+            })
+    return out
+
+
+def cmd_preflight(instance, req):
+    """Checks what the plugin can't see. Every problem carries an exact admin_action."""
+    reg = load_registry(instance)
+    iface = iface_name(instance)
+    port = reg.get("listen_port") or req.get("listen_port")
+    host = req.get("endpoint_host") or reg.get("endpoint_host")
+    checks = []
+    handshake_seen = False
+    if iface_up(iface) and have_wireguard():
+        r = run([WG, "show", iface, "latest-handshakes"], check=False)
+        handshake_seen = any(l.split()[-1:] not in (["0"], []) for l in r.stdout.splitlines())
+
+    def add(cid, status, title, detail="", action=""):
+        checks.append({"id": cid, "status": status, "title": title, "detail": detail, "admin_action": action})
+
+    if have_wireguard():
+        add("wireguard_tools", "ok", "WireGuard tools are installed")
+    else:
+        add("wireguard_tools", "fail", "WireGuard tools are missing",
+            action="sudo apt install wireguard-tools")
+
+    if os.path.isdir("/sys/module/wireguard") or iface_up(iface):
+        add("kernel_module", "ok", "The WireGuard kernel module is available")
+    else:
+        r = run(["/usr/sbin/modprobe", "wireguard"], check=False) if os.path.exists("/usr/sbin/modprobe") else None
+        if r is not None and r.returncode == 0:
+            add("kernel_module", "ok", "The WireGuard kernel module is available")
+        else:
+            add("kernel_module", "fail", "The WireGuard kernel module could not be loaded",
+                "Containers and some VPS plans don't allow kernel modules.",
+                "Load it on the host with: sudo modprobe wireguard, or ask your hosting provider to enable WireGuard.")
+
+    if "subnet" not in reg:
+        add("interface", "warn", "The VPN server has not been set up yet",
+            action="Open the TunnelPlus settings in Koha and press Set up server.")
+    elif iface_up(iface):
+        add("interface", "ok", "The VPN interface %s is up" % iface)
+    else:
+        add("interface", "fail", "The VPN interface %s is down" % iface,
+            action="sudo systemctl restart wg-quick@%s, then check: journalctl -u wg-quick@%s" % (iface, iface))
+
+    if port:
+        r = run(["/usr/sbin/ufw", "status"], check=False) if os.path.exists("/usr/sbin/ufw") else None
+        if r is not None and "Status: active" in r.stdout:
+            if re.search(r"^%d(/udp)?\s+ALLOW" % int(port), r.stdout, re.M):
+                add("ufw", "ok", "The server firewall (UFW) allows UDP port %s" % port)
+            else:
+                add("ufw", "fail", "The server firewall (UFW) blocks UDP port %s" % port,
+                    action="sudo ufw allow %s/udp comment 'Koha TunnelPlus %s'" % (port, instance))
+        else:
+            add("ufw", "ok", "No active UFW firewall on this server",
+                "If another firewall (nftables, iptables or a cloud security group) is in use, it must allow UDP port %s." % port)
+
+    if host and valid_host(host):
+        try:
+            resolved = sorted({a[4][0] for a in socket.getaddrinfo(host, None, socket.AF_INET)})
+        except OSError:
+            resolved = []
+        local = local_addresses()
+        ec2 = ec2_metadata()
+        if ec2:
+            for c in ec2_checks(ec2, host, resolved, port, handshake_seen):
+                checks.append(c)
+        elif not resolved:
+            add("endpoint_dns", "fail", "%s does not resolve" % host,
+                action="Create a DNS A record for %s pointing to this server's public IP address." % host)
+        elif any(ip in local for ip in resolved):
+            add("endpoint_dns", "ok", "%s points straight at this server (%s)" % (host, ", ".join(resolved)))
+        else:
+            tunnel = ipaddress.IPv4Network(reg["subnet"]) if "subnet" in reg else None
+            lan = sorted(a for a in local if a and "." in a and not a.startswith("127.")
+                         and not (tunnel and ipaddress.IPv4Address(a) in tunnel))
+            add("port_forward", "warn", "This server is behind a router or NAT",
+                "%s resolves to %s, which is not an address on this server." % (host, ", ".join(resolved)),
+                "On the router or cloud firewall in front of this server, forward UDP port %s to %s port %s." %
+                (port or "(the VPN port)", " or ".join(lan) or "this server", port or "(the VPN port)"))
+
+    with open("/proc/sys/net/ipv4/ip_forward") as f:
+        forwarding = f.read().strip() == "1"
+    if req.get("full_tunnel") and not forwarding:
+        add("ip_forward", "fail", "IP forwarding is off, so full-tunnel clients can't reach the internet",
+            action="echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-tunnelplus.conf && sudo sysctl --system")
+    else:
+        add("ip_forward", "ok", "IP forwarding is %s, which is fine for staff-interface-only access" % ("on" if forwarding else "off"))
+
+    if "subnet" in reg:
+        overlap = routes_overlapping(ipaddress.IPv4Network(reg["subnet"]), iface)
+        if overlap:
+            add("subnet_overlap", "warn", "The VPN subnet overlaps another network on this server",
+                ", ".join(overlap), "Choose a different VPN subnet in the TunnelPlus settings.")
+
+    access_checks(instance, reg, add)
+
+    return {"checks": checks, "checked_at": int(time.time()), "handshake_seen": handshake_seen}
+
+
+def cmd_setup(instance, req):
+    """Create or reconfigure this instance's interface. Safe to run again with the same values."""
+    if not have_wireguard():
+        raise Fail("missing_wireguard", "WireGuard tools are not installed. As root run: apt install wireguard-tools")
+    port = check_port(req.get("listen_port"))
+    net = check_subnet(req.get("subnet"))
+    host = req.get("endpoint_host")
+    if host is not None and not valid_host(host):
+        raise Fail("invalid", "endpoint_host is not a valid host name or IPv4 address")
+    access = check_access(req) if "staff_ports" in req else None
+    iface = iface_name(instance)
+
+    with lock():
+        reg = load_registry(instance)
+        for name, other in other_instances(instance).items():
+            if other.get("listen_port") == port:
+                raise Fail("conflict", "UDP port %d is already used by another Koha instance on this server" % port)
+            if other.get("subnet") and ipaddress.IPv4Network(other["subnet"]).overlaps(net):
+                raise Fail("conflict", "subnet %s overlaps another Koha instance's VPN subnet" % net)
+        if reg.get("listen_port") != port and udp_port_in_use(port):
+            raise Fail("conflict", "UDP port %d is already in use on this server" % port)
+        overlap = routes_overlapping(net, iface)
+        if overlap:
+            raise Fail("conflict", "subnet %s overlaps a network already on this server: %s" % (net, ", ".join(overlap)))
+
+        os.makedirs(WG_DIR, mode=0o700, exist_ok=True)
+        if not os.path.exists(key_path(instance)):
+            priv = run([WG, "genkey"]).stdout.strip()
+            write_file(key_path(instance), priv + "\n", 0o600)
+
+        changed_net = reg.get("subnet") not in (None, str(net))
+        reg_old_subnet = reg.get("subnet")
+        reg.pop("stopped", None)
+        reg.update({"listen_port": port, "subnet": str(net), "endpoint_host": host,
+                    "interface": iface, "public_key": server_public_key(instance),
+                    "updated_at": int(time.time())})
+        # Changing the subnet invalidates every device address, so start with no peers;
+        # the plugin re-sends its peers with apply once it has renumbered them.
+        peers = [] if changed_net else reg.get("peers", [])
+        reg["peers"] = peers
+        if changed_net and reg.get("access"):
+            old = dict(reg, subnet=reg_old_subnet)
+            remove_access(instance, old)
+            reg["ufw_rules"] = old.get("ufw_rules", [])
+        if access is not None:
+            reg["access"] = access
+        apply_access(instance, reg)    # firewall file first: the interface loads it on start
+        write_file(conf_path(instance), render_conf(instance, reg, peers, server_private_key(instance)), 0o600)
+        save_registry(instance, reg)
+
+        run([SYSTEMCTL, "enable", "wg-quick@" + iface])
+        run([SYSTEMCTL, "restart", "wg-quick@" + iface])
+        # The interface loads its firewall itself (PostUp), but don't rely on it: load it again
+        # and say so if it fails, instead of leaving the VPN without its rules.
+        fw_error = load_firewall(instance) if reg.get("access") else None
+        if fw_error:
+            raise Fail("firewall", "The VPN is up, but its firewall rules could not be loaded: " + fw_error)
+        if reg.get("access", {}).get("vpn_dns"):
+            run([SYSTEMCTL, "restart", dns_unit(instance)], check=False)
+
+    return {"interface": iface, "public_key": reg["public_key"], "listen_port": port,
+            "subnet": str(net), "server_ip": str(net.network_address + 1), "peers_cleared": changed_net,
+            "access": reg.get("access"), "ufw_rules": reg.get("ufw_rules", [])}
+
+
+def cmd_apply(instance, req):
+    """Replace the interface's peers with exactly the list given."""
+    with lock():
+        reg = load_registry(instance)
+        if "subnet" not in reg:
+            raise Fail("not_setup", "Set up the server before adding devices")
+        peers = check_peers(req.get("peers"), ipaddress.IPv4Network(reg["subnet"]))
+        reg["peers"] = peers
+        reg["applied_at"] = int(time.time())
+        write_file(conf_path(instance), render_conf(instance, reg, peers, server_private_key(instance)), 0o600)
+        save_registry(instance, reg)
+        sync_interface(instance)
+    return {"peers": len(peers), "applied_at": reg["applied_at"]}
+
+
+def _remove_interface(instance):
+    iface = iface_name(instance)
+    try:
+        remove_access(instance, load_registry(instance))
+    except (OSError, ValueError):
+        remove_access(instance, {})
+    shutil.rmtree(var_dir(instance), ignore_errors=True)
+    run([SYSTEMCTL, "disable", "--now", "wg-quick@" + iface], check=False)
+    if iface_up(iface):
+        run([IP, "link", "delete", "dev", iface], check=False)
+    for p in (conf_path(instance), key_path(instance)):
+        if os.path.exists(p):
+            os.unlink(p)
+    return iface
+
+
+def cmd_stop(instance, req):
+    """Plugin disabled: take the VPN down and off boot, but keep keys and config so enabling
+    the plugin again brings every device back exactly as it was."""
+    iface = iface_name(instance)
+    with lock():
+        reg = load_registry(instance)
+        run([SYSTEMCTL, "disable", "--now", "wg-quick@" + iface], check=False)
+        reg["stopped_at"] = int(time.time())
+        reg["stopped"] = True
+        save_registry(instance, reg)
+    return {"interface": iface, "stopped": True}
+
+
+def cmd_start(instance, req):
+    """Plugin enabled again: bring the VPN back if it had been set up."""
+    iface = iface_name(instance)
+    with lock():
+        reg = load_registry(instance)
+        reg.pop("stopped", None)
+        save_registry(instance, reg)
+        if "subnet" in reg and os.path.exists(conf_path(instance)):
+            run([SYSTEMCTL, "enable", "--now", "wg-quick@" + iface])
+            if reg.get("access"):
+                load_firewall(instance)
+            return {"interface": iface, "started": True}
+    return {"interface": iface, "started": False}
+
+
+def cmd_teardown(instance, req):
+    """Remove this instance's interface, config and keys, but leave it enabled for TunnelPlus."""
+    if req.get("confirm") != instance:
+        raise Fail("invalid", "teardown needs {\"confirm\": \"%s\"}" % instance)
+    with lock():
+        iface = _remove_interface(instance)
+        save_registry(instance, {"enabled": True, "torn_down_at": int(time.time())})
+    return {"interface": iface, "removed": True}
+
+
+def cmd_unlock(instance, req):
+    """Break glass: an administrator on the server turns Koha's library IP check off, so staff
+    can log in without the VPN again. Run as root: tunnelplus-helper --instance NAME unlock.
+    The plugin notices and switches its lockdown off too, so it doesn't come back at night."""
+    if koha_sudo_user():
+        raise Fail("forbidden", "unlock is for an administrator on the server, not for Koha")
+    if not os.access(KOHA_MYSQL, os.X_OK):
+        raise Fail("system", "koha-mysql was not found. In Koha, set the StaffLoginRestrictLibraryByIP preference to \"Don't restrict\".")
+    done = []
+    run([KOHA_MYSQL, instance], stdin="UPDATE systempreferences SET value = '0' WHERE variable = 'StaffLoginRestrictLibraryByIP';\n")
+    done.append("StaffLoginRestrictLibraryByIP turned off for %s" % instance)
+    # Koha caches preferences; clear the cache so the change applies straight away.
+    if run([SYSTEMCTL, "is-active", "--quiet", "memcached"], check=False).returncode == 0:
+        run([SYSTEMCTL, "restart", "memcached"], check=False)
+        done.append("memcached restarted (Koha's preference cache)")
+    if os.access(KOHA_PLACK, os.X_OK) and run([KOHA_PLACK, "--restart", instance], check=False).returncode == 0:
+        done.append("Plack restarted for %s" % instance)
+    with lock():
+        reg = load_registry(instance)
+        reg["unlocked_at"] = int(time.time())
+        save_registry(instance, reg)
+    return {"unlocked": True, "done": done}
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def cmd_uninstall(instance, req):
+    """Plugin deleted: put the server back the way it was before install.sh ran for this
+    instance. When the last instance goes, the helper removes itself and anything install.sh
+    added (packages and folders it created), unless something else now uses them."""
+    if req.get("confirm") != instance:
+        raise Fail("invalid", "uninstall needs {\"confirm\": \"%s\"}" % instance)
+    removed = []
+    with lock():
+        try:
+            reg = load_registry(instance)
+        except (OSError, ValueError):
+            reg = {}
+        iface = _remove_interface(instance)
+        removed.append("VPN interface %s, its config and keys" % iface)
+        sudoers = os.path.join(SUDOERS_DIR, "tunnelplus-" + instance)
+        if os.path.exists(sudoers):
+            os.unlink(sudoers)
+            removed.append(sudoers)
+        if os.path.exists(registry_path(instance)):
+            os.unlink(registry_path(instance))
+        remaining = [n for n in os.listdir(INSTANCES) if n.endswith(".json")] if os.path.isdir(INSTANCES) else []
+        state = load_state()
+
+    if not remaining:
+        removed += _remove_everything(state)
+
+    return {"interface": iface, "removed": removed, "last_instance": not remaining,
+            "listen_port": reg.get("listen_port"), "endpoint_host": reg.get("endpoint_host")}
+
+
+def _remove_everything(state):
+    removed = []
+    if any(os.path.exists(os.path.join(UNIT_DIR, u)) for u in TIMER_UNITS):
+        run([SYSTEMCTL, "disable", "--now", "tunnelplus-collect.timer"], check=False)
+        for u in TIMER_UNITS:
+            p = os.path.join(UNIT_DIR, u)
+            if os.path.exists(p):
+                os.unlink(p)
+        run([SYSTEMCTL, "daemon-reload"], check=False)
+        removed.append("the tunnelplus-collect timer")
+    shutil.rmtree(VAR, ignore_errors=True)
+    # Packages: only those install.sh installed, and only if no other WireGuard config exists.
+    pkgs = [p for p in state.get("installed_packages", []) if re.match(r"^[a-z0-9.+-]+$", p)]
+    others = [f for f in os.listdir(WG_DIR)] if os.path.isdir(WG_DIR) else []
+    if pkgs and not others:
+        # Runs after this request returns, so the web page doesn't wait. dpkg --remove (not
+        # apt-get remove) refuses to remove a package something else now depends on, instead of
+        # removing that too.
+        r = run(["/usr/bin/systemd-run", "--no-block", "--unit", "tunnelplus-remove-packages",
+                 "/usr/bin/dpkg", "--remove"] + pkgs, check=False)
+        if r.returncode == 0:
+            removed.append("packages: " + " ".join(pkgs))
+        else:
+            removed.append("kept %s: could not schedule removal, run: sudo dpkg --remove %s" % (" ".join(pkgs), " ".join(pkgs)))
+    elif pkgs:
+        removed.append("kept %s: other WireGuard configs are in %s" % (" ".join(pkgs), WG_DIR))
+    if state.get("created_wg_dir") and os.path.isdir(WG_DIR) and not os.listdir(WG_DIR):
+        os.rmdir(WG_DIR)
+        removed.append(WG_DIR)
+    shutil.rmtree(ETC, ignore_errors=True)
+    removed.append(ETC)
+    if os.path.exists(SELF):
+        os.unlink(SELF)  # safe: this process already has the file open
+        removed.append(SELF)
+    return removed
+
+
+COMMANDS = {
+    "version": cmd_version,
+    "status": cmd_status,
+    "preflight": cmd_preflight,
+    "setup": cmd_setup,
+    "apply": cmd_apply,
+    "teardown": cmd_teardown,
+    "stop": cmd_stop,
+    "start": cmd_start,
+    "uninstall": cmd_uninstall,
+    "collect": cmd_collect,
+    "connections": cmd_connections,
+    "unlock": cmd_unlock,
+}
+
+
+def main(argv):
+    try:
+        args = [a for a in argv[1:]]
+        cmd = next((a for a in args if a in COMMANDS), None)
+        if not cmd:
+            raise Fail("usage", "usage: tunnelplus-helper [--instance NAME] {%s}" % ",".join(COMMANDS))
+        instance = None if (cmd == "collect" and "--all" in args and os.geteuid() == 0) else caller_instance(args)
+        raw = "" if sys.stdin.isatty() else sys.stdin.read(MAX_INPUT + 1)
+        if len(raw) > MAX_INPUT:
+            raise Fail("invalid", "request too large")
+        req = json.loads(raw) if raw.strip() else {}
+        if not isinstance(req, dict):
+            raise Fail("invalid", "request must be a JSON object")
+        result = COMMANDS[cmd](instance, req)
+        result["ok"] = True
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except Fail as e:
+        print(json.dumps({"ok": False, "error": e.message, "error_code": e.code}))
+        return 1
+    except Exception as e:  # never leak a traceback to the web page
+        print(json.dumps({"ok": False, "error": "%s: %s" % (type(e).__name__, e), "error_code": "internal"}))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

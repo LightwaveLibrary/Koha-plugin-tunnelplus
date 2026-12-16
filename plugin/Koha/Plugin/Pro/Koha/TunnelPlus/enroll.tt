@@ -1,0 +1,48 @@
+[% INCLUDE 'doc-head-open.inc' %]
+<title>New device &rsaquo; TunnelPlus &rsaquo; Tools &rsaquo; Koha</title>
+[% INCLUDE 'doc-head-close.inc' %]
+<meta name="referrer" content="no-referrer">
+</head>
+<body id="plugin_tunnelplus_enroll" class="tools">
+[% INCLUDE 'header.inc' %]
+[% INCLUDE 'cat-search.inc' %]
+
+<nav id="breadcrumbs" aria-label="Breadcrumb" class="breadcrumb">
+  <ol>
+    <li><a href="/cgi-bin/koha/mainpage.pl">Home</a></li>
+    <li><a href="/cgi-bin/koha/tools/tools-home.pl">Tools</a></li>
+    <li><a href="/cgi-bin/koha/plugins/run.pl?class=[% CLASS | uri %]&amp;method=tool">TunnelPlus</a></li>
+    <li><a href="#" aria-current="page">New device</a></li>
+  </ol>
+</nav>
+
+<div class="main container-fluid tp">
+  [% page_word = 'new device' %]
+  [% INCLUDE "$PLUGIN_DIR/brand.inc" %]
+
+  [% IF reissued %]<div class="alert alert-info"><strong>New setup for [% device.name | html %].</strong> The old one has stopped working. On the device, import this QR code or file in the WireGuard app, then delete the old tunnel.</div>[% END %]
+  <div class="alert alert-warning"><strong>This is shown only once.</strong> The device's private key isn't stored anywhere. Set the device up now; if you leave this page, press Reissue on the device to get a new one.</div>
+
+  <div class="tp-grid" style="grid-template-columns:minmax(260px,360px) 1fr">
+    <section class="tp-card" style="text-align:center">
+      <h2>[% device.name | html %]</h2>
+      [% IF qr %]<img src="[% qr | html %]" alt="QR code for the device's VPN settings" style="width:100%;max-width:320px;image-rendering:pixelated">
+      [% ELSE %]<p class="tp-bad">The QR code could not be drawn ([% qr_error | html %]). Use the file instead.</p>[% END %]
+      <p class="tp-hint">[% IF owner_name %][% owner_name | html %] &middot; [% END %]<code>[% device.ip | html %]</code>[% IF device.expires_on %] &middot; expires [% device.expires_on.substr(0, 10) | html %][% END %]</p>
+    </section>
+    <section class="tp-card">
+      <h2>Set up the device</h2>
+      <ol style="line-height:1.8">
+        <li>Install the free <strong>WireGuard</strong> app (App Store, Google Play, or wireguard.com for Windows and Mac).</li>
+        <li><strong>Phone or tablet:</strong> tap <em>+</em>, then <em>Scan from QR code</em>, and scan the code.<br>
+            <strong>Computer:</strong> download the file below, then in WireGuard choose <em>Import tunnel(s) from file</em>.</li>
+        <li>Turn the tunnel on. Within a few seconds it shows as <em>Connected</em> on the TunnelPlus page.</li>
+      </ol>
+      <p><a class="btn btn-primary" download="[% filename | html %]" href="data:text/plain;base64,[% config_b64 | html %]">Download [% filename | html %]</a></p>
+      <details><summary>Show the settings as text</summary><pre style="margin-top:8px">[% config | html %]</pre></details>
+    </section>
+  </div>
+  <p><a class="btn btn-default" href="/cgi-bin/koha/plugins/run.pl?class=[% CLASS | uri %]&amp;method=tool">Done</a></p>
+</div>
+
+[% INCLUDE 'intranet-bottom.inc' %]
